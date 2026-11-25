@@ -68,6 +68,6 @@ resource "aws_s3_bucket_policy" "frontend_policy" {
   })
 }
 
-output "frontend_url" {
-  value = "https://${aws_cloudfront_distribution.frontend_cdn.domain_name}"
+output "cloudfront_distribution_id" {
+  value = aws_cloudfront_distribution.frontend_cdn.id
 }

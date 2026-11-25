@@ -13,9 +13,8 @@
         <!-- login page -->
         <div id="loginView" class="card">
             <h2>Staff & Admin Portal Login</h2>
-            <input type="text" id="loginStaffId" placeholder="Staff ID (e.g. 001 or ADMIN)">
-            <input type="password" id="loginPassword" placeholder="Password">
-            <button onclick="login()">Login</button>
+            <p class="hint">You'll be taken to a secure sign-in page. Use your Staff ID as the username.</p>
+            <button onclick="login()">Sign in</button>
             <div id="loginStatus" class="status"></div>
         </div>
 
@@ -34,8 +33,13 @@
                 <h2>Add New Staff Member</h2>
                 <input type="text" id="staffId" placeholder="Staff ID (e.g. 003)">
                 <input type="text" id="staffName" placeholder="Full Name">
-                <input type="text" id="staffRole" placeholder="Role (e.g. Cloud Engineer, Admin)">
-                <input type="password" id="staffPassword" placeholder="Initial Password">
+                <input type="text" id="staffJobTitle" placeholder="Job title (e.g. Cloud Engineer)">
+                <label for="staffRole">Access level</label>
+                <select id="staffRole">
+                    <option value="STAFF" selected>Staff - logs and sees own shifts</option>
+                    <option value="ADMIN">Admin - manages staff and all shifts</option>
+                </select>
+                <input type="password" id="staffPassword" placeholder="Temporary password (min 10 chars, A-z + number)">
                 <button onclick="addStaff()">Register Staff</button>
                 <div id="staffStatus" class="status"></div>
             </div>
@@ -43,7 +47,9 @@
             <!-- log shift form -->
             <div class="card">
                 <h2>Log Shift</h2>
-                <input type="text" id="shiftStaffId" placeholder="Staff ID">
+                <div id="shiftStaffIdWrap" class="hidden">
+                    <input type="text" id="shiftStaffId" placeholder="Staff ID">
+                </div>
                 <input type="date" id="shiftDate">
                 <select id="shiftType">
                     <option value="MORNING_SHIFT">Morning Shift</option>
@@ -69,12 +75,13 @@
                             <tr>
                                 <th>Staff ID</th>
                                 <th>Full Name</th>
-                                <th>Role</th>
-                                <th>Action</th>
+                                <th>Job Title</th>
+                                <th>Access</th>
+                                <th>Actions</th>
                             </tr>
                         </thead>
                         <tbody id="staffTableBody">
-                            <tr><td colspan="4" class="empty-msg">Loading staff...</td></tr>
+                            <tr><td colspan="5" class="empty-msg">Loading staff...</td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -89,7 +96,7 @@
                             <tr>
                                 <th>Staff ID</th>
                                 <th>Full Name</th>
-                                <th>Role</th>
+                                <th>Job Title</th>
                                 <th>Date</th>
                                 <th>Shift</th>
                                 <th>Hours</th>
@@ -105,6 +112,7 @@
         </div>
 
     </div>
+    <script src="config.js"></script>
     <script src="app.js"></script>
 </body>
 </html>

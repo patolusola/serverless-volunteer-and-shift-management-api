@@ -19,13 +19,8 @@ resource "aws_iam_role" "github_actions_role" {
       "Action": "sts:AssumeRoleWithWebIdentity",
       "Condition": {
         "StringEquals": {
-          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
-        },
-        "StringLike": {
-          "token.actions.githubusercontent.com:sub": "repo:*"
-        },
-        "StringEqualsIgnoreCase": {
-          "token.actions.githubusercontent.com:repository": "patolusola/serverless-volunteer-and-shift-management-api"
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+          "token.actions.githubusercontent.com:sub": "repo:patolusola/serverless-volunteer-and-shift-management-api:ref:refs/heads/main"
         }
       }
     }
@@ -34,6 +29,9 @@ resource "aws_iam_role" "github_actions_role" {
 EOF
 }
 
+# TODO (later in Phase 1): replace AdministratorAccess with a policy that only
+# allows the services this project deploys. The trust policy above already
+# limits this role to pushes on the main branch of this repo.
 resource "aws_iam_role_policy_attachment" "github_actions_admin" {
   role       = aws_iam_role.github_actions_role.name
   policy_arn = "arn:aws:iam::aws:policy/AdministratorAccess"

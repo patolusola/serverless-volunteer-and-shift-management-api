@@ -1,11 +1,10 @@
-# this would zip the python code automatically
+# Zips the Python code automatically (into build/, which is git-ignored)
 data "archive_file" "lambda_zip" {
   type        = "zip"
   source_dir  = "${path.module}/api"
-  output_path = "${path.module}/api.zip"
+  output_path = "${path.module}/build/api.zip"
 }
 
-# to create a security badge (iam role) for the robot
 resource "aws_iam_role" "lambda_role" {
   name = "volunteer_api_lambda_role"
   assume_role_policy = jsonencode({
@@ -20,7 +19,8 @@ resource "aws_iam_role" "lambda_role" {
   })
 }
 
-# this gives permission to the badge to write to dynamodb and save logs
+# Least privilege: only this table (and its index), only this function's
+# logs, and only the Cognito admin actions the API actually uses.
 resource "aws_iam_role_policy" "lambda_policy" {
   name = "volunteer_api_lambda_policy"
   role = aws_iam_role.lambda_role.id
@@ -28,42 +28,58 @@ resource "aws_iam_role_policy" "lambda_policy" {
     Version = "2012-10-17"
     Statement = [
       {
+        Effect = "Allow"
         Action = [
           "dynamodb:PutItem",
           "dynamodb:GetItem",
           "dynamodb:UpdateItem",
           "dynamodb:DeleteItem",
           "dynamodb:Query",
-          "dynamodb:Scan"
         ]
-        Effect   = "Allow"
-        Resource = aws_dynamodb_table.volunteer_table.arn
+        Resource = [
+          aws_dynamodb_table.volunteer_table.arn,
+          "${aws_dynamodb_table.volunteer_table.arn}/index/*",
+        ]
       },
       {
+        Effect = "Allow"
+        Action = [
+          "cognito-idp:AdminCreateUser",
+          "cognito-idp:AdminDeleteUser",
+          "cognito-idp:AdminAddUserToGroup",
+          "cognito-idp:AdminDisableUser",
+          "cognito-idp:AdminEnableUser",
+          "cognito-idp:AdminUserGlobalSignOut",
+          "cognito-idp:AdminSetUserPassword",
+        ]
+        Resource = aws_cognito_user_pool.staff.arn
+      },
+      {
+        Effect = "Allow"
         Action = [
           "logs:CreateLogGroup",
           "logs:CreateLogStream",
-          "logs:PutLogEvents"
+          "logs:PutLogEvents",
         ]
-        Effect   = "Allow"
-        Resource = "arn:aws:logs:*:*:*"
-      }
+        Resource = "arn:aws:logs:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:log-group:/aws/lambda/VolunteerShiftAPI:*"
+      },
     ]
   })
 }
 
-# this code builds the actual Lambda robot
 resource "aws_lambda_function" "api_lambda" {
   filename         = data.archive_file.lambda_zip.output_path
   function_name    = "VolunteerShiftAPI"
   role             = aws_iam_role.lambda_role.arn
   handler          = "app.lambda_handler"
   source_code_hash = data.archive_file.lambda_zip.output_base64sha256
-  runtime          = "python3.9"
+  runtime          = "python3.12"
+  timeout          = 10
 
   environment {
     variables = {
-      TABLE_NAME = aws_dynamodb_table.volunteer_table.name
+      TABLE_NAME   = aws_dynamodb_table.volunteer_table.name
+      USER_POOL_ID = aws_cognito_user_pool.staff.id
     }
   }
 }

@@ -1,3 +1,13 @@
+# Single-table design. Every key starts with the organisation ID, so one
+# organisation can never read another's data.
+#
+#   Staff profile : PK = ORG#<org>                 SK = STAFF#<staff_id>
+#   Shift         : PK = ORG#<org>#STAFF#<staff_id> SK = SHIFT#<date>#<shift_id>
+#                   GSI1PK = ORG#<org>#SHIFTS       GSI1SK = <date>#<staff_id>#<shift_id>
+#
+# - "list staff in my org"        -> Query PK = ORG#<org>
+# - "my shifts"                   -> Query PK = ORG#<org>#STAFF#<me>
+# - "all shifts in my org" (admin) -> Query GSI1 (sorted by date, ready for calendar views)
 resource "aws_dynamodb_table" "volunteer_table" {
   name         = "VolunteerManagement"
   billing_mode = "PAY_PER_REQUEST"
@@ -13,21 +23,28 @@ resource "aws_dynamodb_table" "volunteer_table" {
     name = "SK"
     type = "S"
   }
+
+  attribute {
+    name = "GSI1PK"
+    type = "S"
+  }
+
+  attribute {
+    name = "GSI1SK"
+    type = "S"
+  }
+
+  global_secondary_index {
+    name            = "GSI1"
+    hash_key        = "GSI1PK"
+    range_key       = "GSI1SK"
+    projection_type = "ALL"
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
 }
 
-resource "aws_dynamodb_table_item" "admin_user" {
-  table_name = aws_dynamodb_table.volunteer_table.name
-  hash_key   = aws_dynamodb_table.volunteer_table.hash_key
-  range_key  = aws_dynamodb_table.volunteer_table.range_key
-
-  item = <<ITEM
-{
-  "PK": {"S": "VOL#ADMIN"},
-  "SK": {"S": "PROFILE"},
-  "StaffId": {"S": "ADMIN"},
-  "FullName": {"S": "System Administrator"},
-  "Role": {"S": "ADMIN"},
-  "Password": {"S": "8c6976e5b5410415bde908bd4dee15dfb167a9c873fc4bb8a81f6f2ab448a918"}
-}
-ITEM
-}
+# NOTE: the hard-coded admin account that used to live here has been removed.
+# Create your first admin with scripts/create_admin.sh (see README).
