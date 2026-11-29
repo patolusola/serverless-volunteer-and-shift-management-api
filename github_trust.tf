@@ -4,6 +4,10 @@ resource "aws_iam_openid_connect_provider" "github" {
   thumbprint_list = ["1c58a3a8518e8759bf075b76b750d4f2df264fcd", "6938fd4d98bab03faadb97b34396831e3780aea1", "1b511abead59c6ce207077c0bf0e0043b1382612"]
 }
 
+# Only pushes to the main branch of this repo can deploy. GitHub has two
+# formats for the "sub" claim: the classic one, and the newer one with
+# immutable owner/repo IDs (default for repos created after July 2026).
+# Both are allowed here so the pipeline works either way.
 resource "aws_iam_role" "github_actions_role" {
   name = "github-actions-deploy-role"
 
@@ -19,8 +23,13 @@ resource "aws_iam_role" "github_actions_role" {
       "Action": "sts:AssumeRoleWithWebIdentity",
       "Condition": {
         "StringEquals": {
-          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": "repo:patolusola/serverless-volunteer-and-shift-management-api:ref:refs/heads/main"
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+        },
+        "StringLike": {
+          "token.actions.githubusercontent.com:sub": [
+            "repo:patolusola/serverless-volunteer-and-shift-management-api:ref:refs/heads/main",
+            "repo:patolusola@*/serverless-volunteer-and-shift-management-api@*:ref:refs/heads/main"
+          ]
         }
       }
     }
