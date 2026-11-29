@@ -28,6 +28,13 @@
                 <button class="btn-logout" onclick="logout()">Logout</button>
             </div>
 
+            <!-- clock in / out - everyone -->
+            <div id="clockCard" class="card">
+                <h2>My Shifts Today</h2>
+                <div id="clockStatus" class="status"></div>
+                <div id="clockList" class="clock-list"></div>
+            </div>
+
             <!-- pending approvals - admins and managers -->
             <div id="pendingCard" class="card hidden">
                 <h2>Pending Approvals <span id="pendingCount" class="count">0</span></h2>
@@ -56,7 +63,7 @@
             <div id="locationsCard" class="card hidden">
                 <h2>Locations</h2>
                 <div class="inline-form">
-                    <input type="text" id="newLocationName" placeholder="New location name (e.g. Ikeja Branch)">
+                    <input type="text" id="newLocationName" placeholder="New location name (e.g. Victoria Island)">
                     <button onclick="addLocation()">Add location</button>
                 </div>
                 <div id="locationsStatus" class="status"></div>
@@ -81,7 +88,7 @@
                 <h2 id="staffFormTitle">Add New Staff Member</h2>
                 <input type="text" id="staffId" placeholder="Staff ID (e.g. 003)">
                 <input type="text" id="staffName" placeholder="Full Name">
-                <input type="text" id="staffJobTitle" placeholder="Job title (e.g. Nurse)">
+                <input type="text" id="staffJobTitle" placeholder="Job title (e.g. Cloud Engineer)">
                 <div id="staffCreateOnly">
                     <input type="email" id="staffEmail" placeholder="Email (for shift notifications)">
                     <input type="password" id="staffPassword" placeholder="Temporary password (min 10 chars, A-z + number)">
@@ -139,6 +146,74 @@
                         <tbody id="staffTableBody">
                             <tr><td colspan="7" class="empty-msg">Loading staff...</td></tr>
                         </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- timesheets - everyone (staff see their own) -->
+            <div id="timesheetsCard" class="card">
+                <h2 id="timesheetsTitle">Timesheets</h2>
+                <div class="filter-row">
+                    <label>From <input type="date" id="tsFrom"></label>
+                    <label>To <input type="date" id="tsTo"></label>
+                    <label id="tsLocationWrap" class="hidden">Location <select id="tsLocation"></select></label>
+                    <button class="btn-inline" onclick="loadTimesheets()">Show</button>
+                    <button class="btn-inline btn-secondary" onclick="exportTimesheetsCsv()">Export CSV</button>
+                </div>
+                <div id="timesheetStatus" class="status"></div>
+
+                <!-- correction panel (admins and managers) -->
+                <div id="adjustPanel" class="adjust-panel hidden">
+                    <h3 id="adjustTitle">Correct timesheet</h3>
+                    <div class="filter-row">
+                        <label>Clock in <input type="datetime-local" id="adjustIn"></label>
+                        <label>Clock out <input type="datetime-local" id="adjustOut"></label>
+                        <label>Break (minutes) <input type="number" id="adjustBreak" min="0" step="1"></label>
+                    </div>
+                    <input type="text" id="adjustNote" placeholder="Reason for the correction (required, e.g. forgot to clock out)">
+                    <div class="filter-row">
+                        <button class="btn-inline" onclick="saveAdjustment()">Save correction</button>
+                        <button class="btn-inline btn-secondary" onclick="closeAdjust()">Cancel</button>
+                    </div>
+                </div>
+
+                <div class="table-wrapper">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Staff</th>
+                                <th>Date</th>
+                                <th>Location</th>
+                                <th>Shift</th>
+                                <th>Scheduled</th>
+                                <th>In</th>
+                                <th>Out</th>
+                                <th>Break</th>
+                                <th>Worked</th>
+                                <th>Diff</th>
+                                <th>Status</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="timesheetsTableBody">
+                            <tr><td colspan="12" class="empty-msg">Loading...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div id="tsTotalsWrap" class="table-wrapper hidden">
+                    <h3>Totals per person</h3>
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Staff</th>
+                                <th>Shifts</th>
+                                <th>Scheduled hours</th>
+                                <th>Worked hours</th>
+                                <th>Difference</th>
+                                <th>Awaiting approval</th>
+                            </tr>
+                        </thead>
+                        <tbody id="tsTotalsBody"></tbody>
                     </table>
                 </div>
             </div>

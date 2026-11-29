@@ -1,23 +1,3 @@
-"""Shift Manager API (single Lambda behind an HTTP API Gateway).
-
-Security model
---------------
-* API Gateway's JWT authorizer rejects any request without a valid Cognito
-  token, so every request that reaches this function is signed in.
-* The caller's identity and organisation come ONLY from the verified token
-  claims - never from the request body or query string.
-* The caller's role and locations are read from their profile on every
-  request, so deactivation and role changes take effect immediately.
-
-Roles
------
-* ADMIN   - the whole organisation: locations, staff, every shift.
-* MANAGER - only the locations they are assigned to: the staff and shifts there.
-            A manager can't approve their own shift.
-* STAFF   - only themselves: request shifts at their own locations, and edit or
-            cancel their own pending shifts.
-"""
-
 import json
 import os
 import re
@@ -644,6 +624,7 @@ def shift_to_json(item, locations):
         "created_by": item.get("CreatedBy"),
         "reviewed_by": item.get("ReviewedBy"),
         "reason": item.get("RejectionReason") or item.get("CancelReason") or "",
+        **timesheet_fields(item),
     }
 
 
@@ -828,7 +809,9 @@ def review_shift(caller, body, query):
     return response(200, {"message": f"Shift rejected for {item.get('FullName')}."})
 
 
-def check_can_change(authority, status, verb):
+def check_can_change(authority, status, verb, item):
+    if item.get("ClockInAt"):
+        raise ApiError(409, f"This shift has already started, so it can't be {verb}. Use a timesheet correction instead.")
     if authority in ("admin", "manager"):
         if status not in ACTIVE_STATUSES:
             raise ApiError(409, f"A {status.lower()} shift can't be {verb}.")
@@ -839,7 +822,7 @@ def check_can_change(authority, status, verb):
 def update_shift(caller, body, query):
     item, authority = load_target_shift(caller, body)
     status = effective_status(item)
-    check_can_change(authority, status, "edited")
+    check_can_change(authority, status, "edited", item)
 
     new_date = parse_date(body["new_date"]) if body.get("new_date") else item["Date"]
     new_type = parse_shift_type(body["shift_type"]) if body.get("shift_type") else item["ShiftType"]
@@ -905,7 +888,7 @@ def update_shift(caller, body, query):
 
 def cancel_shift(caller, body, query):
     item, authority = load_target_shift(caller, body)
-    check_can_change(authority, effective_status(item), "cancelled")
+    check_can_change(authority, effective_status(item), "cancelled", item)
 
     conditional_update(item, {
         "Status": "CANCELLED",
@@ -954,6 +937,320 @@ def list_shifts(caller, body, query):
     return response(200, {"shifts": shifts})
 
 
+# ---------------------------------------------------------------- clock in/out & timesheets
+#
+#   approved shift ──clock in──► IN_PROGRESS ──(breaks)──► clock out ──► SUBMITTED ──approve──► APPROVED
+#
+# * A person can only be clocked in to one shift at a time. Their profile
+#   holds an "ActiveShift" marker, set with a condition so two clock-ins can't
+#   both succeed.
+# * Times are stored in UTC; the browser shows them in local time.
+# * Managers/admins can correct times (with a required note). A correction
+#   sends the timesheet back for approval.
+
+MAX_SHIFT_MINUTES = 24 * 60
+MAX_TIMESHEET_RANGE_DAYS = 62
+
+
+def iso(dt):
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def parse_timestamp(value, field):
+    text = str(value or "").strip()
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        raise ApiError(400, f"{field} must be a valid date and time.")
+    if dt.tzinfo is None:
+        raise ApiError(400, f"{field} must include a timezone.")
+    return dt.astimezone(timezone.utc)
+
+
+def from_iso(text):
+    return datetime.fromisoformat(text)
+
+
+def minutes_between(start, end):
+    return (end - start).total_seconds() / 60
+
+
+def compute_worked_hours(clock_in, clock_out, break_minutes):
+    minutes = max(minutes_between(clock_in, clock_out) - float(break_minutes), 0)
+    return Decimal(str(round(minutes / 60, 2)))
+
+
+def timesheet_fields(item):
+    return {
+        "clock_in": item.get("ClockInAt"),
+        "clock_out": item.get("ClockOutAt"),
+        "on_break_since": item.get("OnBreakSince"),
+        "break_minutes": item.get("BreakMinutes", 0),
+        "worked_hours": item.get("WorkedHours"),
+        "timesheet_status": item.get("TimesheetStatus", "NOT_STARTED"),
+        "timesheet_approved_by": item.get("TimesheetApprovedBy"),
+        "adjusted_by": item.get("AdjustedBy"),
+        "adjust_note": item.get("AdjustNote", ""),
+    }
+
+
+def guarded_update(item, set_values, condition, cond_names=None, cond_values=None,
+                   remove_fields=(), conflict_message="This shift was changed. Refresh and try again."):
+    """Update a shift only if `condition` still holds (e.g. 'not clocked in yet')."""
+    names = dict(cond_names or {})
+    values = dict(cond_values or {})
+    sets = []
+    for i, (field, value) in enumerate(set_values.items()):
+        names[f"#f{i}"] = field
+        values[f":v{i}"] = value
+        sets.append(f"#f{i} = :v{i}")
+    expression = "SET " + ", ".join(sets)
+    if remove_fields:
+        for j, field in enumerate(remove_fields):
+            names[f"#r{j}"] = field
+        expression += " REMOVE " + ", ".join(f"#r{j}" for j in range(len(remove_fields)))
+    try:
+        table.update_item(
+            Key={"PK": item["PK"], "SK": item["SK"]},
+            UpdateExpression=expression,
+            ConditionExpression=condition,
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues=values,
+        )
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            raise ApiError(409, conflict_message)
+        raise
+
+
+def active_shift_ref(item):
+    return f"{item['Date']}#{item['ShiftId']}"
+
+
+def release_active_shift(item):
+    """Clear the person's 'clocked in' marker if it points at this shift."""
+    try:
+        table.update_item(
+            Key=staff_profile_key(item["OrgId"], item["StaffId"]),
+            UpdateExpression="REMOVE ActiveShift",
+            ConditionExpression="ActiveShift = :ref",
+            ExpressionAttributeValues={":ref": active_shift_ref(item)},
+        )
+    except ClientError as e:
+        if e.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+
+
+def clock_shift(caller, body, query):
+    action = str(body.get("action") or "").strip().upper()
+    if action not in ("IN", "OUT", "BREAK_START", "BREAK_END"):
+        raise ApiError(400, "action must be IN, OUT, BREAK_START or BREAK_END.")
+
+    # People only ever clock in/out of their own shifts.
+    item, _ = load_target_shift(caller, {**body, "staff_id": None})
+    if item.get("StaffId") != caller.staff_id:
+        raise ApiError(403, "You can only clock in to your own shifts.")
+    if effective_status(item) != "APPROVED":
+        raise ApiError(409, "You can only clock in to an approved shift.")
+
+    now = datetime.now(timezone.utc)
+    approved = {":approved": item.get("Status")}
+
+    if action == "IN":
+        shift_day = date_cls.fromisoformat(item["Date"])
+        if abs((shift_day - now.date()).days) > 1:
+            raise ApiError(400, "You can only clock in on the day of the shift.")
+        if item.get("ClockInAt"):
+            raise ApiError(409, "You've already clocked in to this shift.")
+
+        # 1) Claim the "clocked in" marker on the profile (only one at a time)
+        ref = active_shift_ref(item)
+        try:
+            table.update_item(
+                Key=staff_profile_key(caller.org_id, caller.staff_id),
+                UpdateExpression="SET ActiveShift = :ref",
+                ConditionExpression="attribute_not_exists(ActiveShift)",
+                ExpressionAttributeValues={":ref": ref},
+            )
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                raise ApiError(409, "You're already clocked in to another shift. Clock out of it first.")
+            raise
+        # 2) Record the clock-in; if that fails, give the marker back
+        try:
+            guarded_update(
+                item, {"ClockInAt": iso(now), "TimesheetStatus": "IN_PROGRESS", "BreakMinutes": 0},
+                condition="#s = :approved AND attribute_not_exists(ClockInAt)",
+                cond_names={"#s": "Status"}, cond_values=approved,
+                conflict_message="This shift changed or was already clocked in. Refresh and try again.",
+            )
+        except Exception:
+            release_active_shift(item)
+            raise
+        return response(200, {"message": f"Clocked in at {iso(now)}.", "clock_in": iso(now)})
+
+    if not item.get("ClockInAt"):
+        raise ApiError(409, "You haven't clocked in to this shift yet.")
+    if item.get("ClockOutAt"):
+        raise ApiError(409, "You've already clocked out of this shift.")
+    still_open = "attribute_exists(ClockInAt) AND attribute_not_exists(ClockOutAt)"
+
+    if action == "BREAK_START":
+        if item.get("OnBreakSince"):
+            raise ApiError(409, "You're already on a break.")
+        guarded_update(item, {"OnBreakSince": iso(now)},
+                       condition=f"{still_open} AND attribute_not_exists(OnBreakSince)")
+        return response(200, {"message": "Break started."})
+
+    if action == "BREAK_END":
+        if not item.get("OnBreakSince"):
+            raise ApiError(409, "You're not on a break.")
+        total = Decimal(item.get("BreakMinutes", 0)) + Decimal(round(minutes_between(from_iso(item["OnBreakSince"]), now)))
+        guarded_update(item, {"BreakMinutes": total},
+                       condition=f"{still_open} AND OnBreakSince = :since",
+                       cond_values={":since": item["OnBreakSince"]}, remove_fields=("OnBreakSince",))
+        return response(200, {"message": f"Break ended. Total break: {total} minutes."})
+
+    # action == "OUT"
+    clock_in = from_iso(item["ClockInAt"])
+    if minutes_between(clock_in, now) > MAX_SHIFT_MINUTES:
+        raise ApiError(409, "This shift has been open for more than 24 hours. Ask a manager to correct the times.")
+    breaks = Decimal(item.get("BreakMinutes", 0))
+    if item.get("OnBreakSince"):  # clocking out ends any break in progress
+        breaks += Decimal(round(minutes_between(from_iso(item["OnBreakSince"]), now)))
+    worked = compute_worked_hours(clock_in, now, breaks)
+    guarded_update(
+        item,
+        {"ClockOutAt": iso(now), "BreakMinutes": breaks, "WorkedHours": worked, "TimesheetStatus": "SUBMITTED"},
+        condition=still_open, remove_fields=("OnBreakSince",),
+    )
+    release_active_shift(item)
+    return response(200, {"message": f"Clocked out. You worked {worked} hours.", "worked_hours": worked})
+
+
+def list_timesheets(caller, body, query):
+    start = parse_date(query.get("from"))
+    end = parse_date(query.get("to"))
+    if end < start:
+        raise ApiError(400, "'to' must be on or after 'from'.")
+    if (date_cls.fromisoformat(end) - date_cls.fromisoformat(start)).days > MAX_TIMESHEET_RANGE_DAYS:
+        raise ApiError(400, f"Choose a range of at most {MAX_TIMESHEET_RANGE_DAYS} days.")
+    location_filter = str(query.get("location_id") or "").strip().lower()
+
+    if not caller.is_reviewer or query.get("staff_id"):
+        staff_id = clean_staff_id(query["staff_id"]) if caller.is_reviewer else caller.staff_id
+        items = query_all(
+            KeyConditionExpression=Key("PK").eq(staff_shifts_pk(caller.org_id, staff_id))
+            & Key("SK").between(f"SHIFT#{start}#", f"SHIFT#{end}#~"),
+        )
+    else:
+        items = query_all(
+            IndexName="GSI1",
+            KeyConditionExpression=Key("GSI1PK").eq(org_shifts_gsi_pk(caller.org_id))
+            & Key("GSI1SK").between(f"{start}#", f"{end}#~"),
+        )
+
+    items = [
+        i for i in items
+        if shift_authority(caller, i)
+        and effective_status(i) == "APPROVED"
+        and (not location_filter or i.get("LocationId") == location_filter)
+    ]
+    locations = get_locations(caller.org_id)
+    rows = [shift_to_json(i, locations) for i in items]
+    rows.sort(key=lambda r: (r["date"], r["full_name"].lower(), r["shift_type"]))
+    return response(200, {"timesheets": rows, "from": start, "to": end})
+
+
+def load_reviewable_timesheet(caller, body, verb):
+    require_reviewer(caller)
+    item, authority = load_target_shift(caller, body)
+    if authority == "owner":
+        raise ApiError(403, f"You can't {verb} your own timesheet.")
+    if effective_status(item) != "APPROVED":
+        raise ApiError(409, "Timesheets only apply to approved shifts.")
+    return item
+
+
+def adjust_timesheet(caller, body, query):
+    item = load_reviewable_timesheet(caller, body, "correct")
+
+    note = parse_reason(body.get("note"))
+    if len(note) < 3:
+        raise ApiError(400, "Add a short note explaining the correction.")
+    clock_in = parse_timestamp(body.get("clock_in"), "Clock-in time")
+    if body.get("clock_out"):
+        clock_out = parse_timestamp(body.get("clock_out"), "Clock-out time")
+    elif item.get("ClockOutAt"):
+        clock_out = from_iso(item["ClockOutAt"])
+    elif item.get("ClockInAt"):
+        clock_out = None  # still working: only the clock-in time is being fixed
+    else:
+        raise ApiError(400, "Enter both the clock-in and clock-out times.")
+
+    try:
+        break_minutes = Decimal(str(body.get("break_minutes", item.get("BreakMinutes", 0)) or 0))
+    except InvalidOperation:
+        raise ApiError(400, "Break minutes must be a number.")
+    if not break_minutes.is_finite() or break_minutes < 0 or break_minutes != break_minutes.to_integral_value():
+        raise ApiError(400, "Break minutes must be a whole number, 0 or more.")
+
+    shift_day = date_cls.fromisoformat(item["Date"])
+    if abs((clock_in.date() - shift_day).days) > 1:
+        raise ApiError(400, "The clock-in time must be within a day of the shift date.")
+
+    changes = {
+        "ClockInAt": iso(clock_in),
+        "BreakMinutes": break_minutes,
+        "AdjustedBy": caller.staff_id,
+        "AdjustedAt": iso(datetime.now(timezone.utc)),
+        "AdjustNote": note,
+    }
+    removes = ["TimesheetApprovedBy", "TimesheetApprovedAt", "ApprovedHours"]
+    if clock_out:
+        duration = minutes_between(clock_in, clock_out)
+        if duration <= 0:
+            raise ApiError(400, "Clock-out must be after clock-in.")
+        if duration > MAX_SHIFT_MINUTES:
+            raise ApiError(400, "A shift can't be longer than 24 hours.")
+        if float(break_minutes) >= duration:
+            raise ApiError(400, "Breaks can't be as long as the whole shift.")
+        changes.update({
+            "ClockOutAt": iso(clock_out),
+            "WorkedHours": compute_worked_hours(clock_in, clock_out, break_minutes),
+            "TimesheetStatus": "SUBMITTED",
+        })
+        removes.append("OnBreakSince")
+    else:
+        changes["TimesheetStatus"] = "IN_PROGRESS"
+
+    guarded_update(item, changes, condition="#s = :current",
+                   cond_names={"#s": "Status"}, cond_values={":current": item.get("Status")},
+                   remove_fields=tuple(removes))
+    if clock_out:
+        release_active_shift(item)  # fixes a forgotten clock-out
+    return response(200, {"message": f"Timesheet corrected for {item.get('FullName')}. It needs approving again."})
+
+
+def approve_timesheet(caller, body, query):
+    item = load_reviewable_timesheet(caller, body, "approve")
+    status = item.get("TimesheetStatus")
+    if status == "APPROVED":
+        raise ApiError(409, "This timesheet is already approved.")
+    if status != "SUBMITTED":
+        raise ApiError(409, "This timesheet can't be approved until the shift is clocked out.")
+
+    guarded_update(
+        item,
+        {"TimesheetStatus": "APPROVED", "TimesheetApprovedBy": caller.staff_id,
+         "TimesheetApprovedAt": iso(datetime.now(timezone.utc)), "ApprovedHours": item.get("WorkedHours")},
+        condition="TimesheetStatus = :submitted",
+        cond_values={":submitted": "SUBMITTED"},
+        conflict_message="This timesheet was changed. Refresh and try again.",
+    )
+    return response(200, {"message": f"Timesheet approved for {item.get('FullName')} ({item.get('WorkedHours')} hours)."})
+
+
 ROUTES = {
     ("GET", "/me"): get_me,
     ("GET", "/locations"): list_locations,
@@ -970,6 +1267,10 @@ ROUTES = {
     ("POST", "/shifts/review"): review_shift,
     ("POST", "/shifts/update"): update_shift,
     ("POST", "/shifts/cancel"): cancel_shift,
+    ("POST", "/shifts/clock"): clock_shift,
+    ("GET", "/timesheets"): list_timesheets,
+    ("POST", "/timesheets/adjust"): adjust_timesheet,
+    ("POST", "/timesheets/approve"): approve_timesheet,
 }
 
 

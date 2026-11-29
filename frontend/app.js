@@ -182,6 +182,9 @@ function showDashboard(user) {
         STAFF: 'My Shifts',
     }[user.role];
     el('rosterTitle').textContent = isAdmin() ? 'Registered Staff Roster' : 'Staff at Your Locations';
+    el('timesheetsTitle').textContent = isReviewer() ? 'Timesheets' : 'My Timesheet';
+    el('tsLocationWrap').classList.toggle('hidden', !isReviewer());
+    setDefaultTimesheetRange();
 
     fillLocationControls();
     loadDashboardData();
@@ -210,10 +213,12 @@ function fillLocationControls() {
         textContent: isAdmin() ? 'No locations yet - add one in the Locations panel.' : 'You have no locations.',
     })]));
 
-    const filter = el('shiftsLocationFilter');
-    const chosen = filter.value;
-    filter.replaceChildren(new Option('All locations', ''), ...locs.map(l => new Option(l.name, l.location_id)));
-    filter.value = [...filter.options].some(o => o.value === chosen) ? chosen : '';
+    for (const id of ['shiftsLocationFilter', 'tsLocation']) {
+        const filter = el(id);
+        const chosen = filter.value;
+        filter.replaceChildren(new Option('All locations', ''), ...locs.map(l => new Option(l.name, l.location_id)));
+        filter.value = [...filter.options].some(o => o.value === chosen) ? chosen : '';
+    }
 }
 
 async function refreshMe() {
@@ -560,9 +565,9 @@ function canReview(s) {
 function shiftActions(s) {
     const actions = document.createElement('div');
     actions.className = 'actions';
-    const canChange = canReview(s)
+    const canChange = !s.clock_in && (canReview(s)   // started shifts are corrected via the timesheet
         ? ['PENDING', 'APPROVED'].includes(s.status)
-        : s.staff_id === currentUser.staff_id && s.status === 'PENDING';
+        : s.staff_id === currentUser.staff_id && s.status === 'PENDING');
     if (canChange) {
         actions.append(
             actionButton('Edit', '#555', () => startEdit(s)),
@@ -627,10 +632,12 @@ async function loadRoster() {
 async function loadDashboardData() {
     if (isAdmin()) loadLocations();
     if (isReviewer()) loadRoster();
+    loadTimesheets();
 
     try {
         const { shifts = [] } = await api('/shifts');
         allShifts = shifts;
+        renderClockCard();
         if (isReviewer()) renderPending();
         renderShifts();
     } catch (err) {
@@ -639,4 +646,271 @@ async function loadDashboardData() {
             if (isReviewer()) setEmptyMessage('pendingTableBody', 7, 'Error loading shifts.', true);
         }
     }
+}
+
+// ------------------------------------------------------------------ clock in / out
+function localDateString(d = new Date()) {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function shiftDayOffset(dateStr) {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const today = new Date();
+    return Math.round((new Date(y, m - 1, d) - new Date(today.getFullYear(), today.getMonth(), today.getDate())) / 86400000);
+}
+
+function timeOf(iso) {
+    return iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+}
+
+function renderClockCard() {
+    // My approved shifts from yesterday to tomorrow (covers night shifts that cross midnight)
+    const mine = allShifts
+        .filter(s => s.staff_id === currentUser.staff_id && s.status === 'APPROVED' && Math.abs(shiftDayOffset(s.date)) <= 1)
+        .filter(s => shiftDayOffset(s.date) === 0 || s.timesheet_status === 'IN_PROGRESS' ||
+                     (shiftDayOffset(s.date) === 1 && s.shift_type === 'NIGHT_SHIFT') ||
+                     (shiftDayOffset(s.date) === -1 && s.shift_type === 'NIGHT_SHIFT'))
+        .sort((a, b) => a.date.localeCompare(b.date));
+
+    if (mine.length === 0) {
+        const p = document.createElement('p');
+        p.className = 'hint';
+        p.textContent = 'No approved shifts today.';
+        return el('clockList').replaceChildren(p);
+    }
+
+    el('clockList').replaceChildren(...mine.map(s => {
+        const item = document.createElement('div');
+        item.className = 'clock-item';
+        const info = document.createElement('div');
+        const what = document.createElement('div');
+        what.className = 'what';
+        const day = { '-1': 'Yesterday', '0': 'Today', '1': 'Tomorrow' }[shiftDayOffset(s.date)] || s.date;
+        what.textContent = `${friendlyShiftType(s.shift_type)} shift, ${day}${s.location_name ? ` at ${s.location_name}` : ''} (${s.hours}h scheduled)`;
+        const state = document.createElement('div');
+        state.className = 'state';
+        const actions = document.createElement('div');
+        actions.className = 'actions';
+
+        switch (s.timesheet_status) {
+            case 'NOT_STARTED':
+                state.textContent = 'Not clocked in yet';
+                actions.append(actionButton('Clock in', '#22c55e', () => clockAction(s, 'IN')));
+                break;
+            case 'IN_PROGRESS':
+                if (s.on_break_since) {
+                    state.textContent = `Clocked in at ${timeOf(s.clock_in)} · On break since ${timeOf(s.on_break_since)}`;
+                    actions.append(actionButton('End break', '#3b82f6', () => clockAction(s, 'BREAK_END')));
+                } else {
+                    state.textContent = `Clocked in at ${timeOf(s.clock_in)}` + (Number(s.break_minutes) ? ` · Breaks so far: ${s.break_minutes} min` : '');
+                    actions.append(actionButton('Start break', '#555', () => clockAction(s, 'BREAK_START')));
+                }
+                actions.append(actionButton('Clock out', '#ef4444', () => clockAction(s, 'OUT')));
+                break;
+            default:
+                state.textContent = `Done: ${timeOf(s.clock_in)}–${timeOf(s.clock_out)}, worked ${s.worked_hours}h` +
+                    (s.timesheet_status === 'APPROVED' ? ' (approved)' : ' (awaiting approval)');
+        }
+        info.append(what, state);
+        item.append(info, actions);
+        return item;
+    }));
+}
+
+async function clockAction(s, action) {
+    try {
+        const result = await api('/shifts/clock', {
+            method: 'POST',
+            body: JSON.stringify({ date: s.date, shift_id: s.shift_id, action }),
+        });
+        setStatus('clockStatus', action === 'IN' ? `Clocked in at ${timeOf(result.clock_in)}.` : result.message, 'success');
+        loadDashboardData();
+    } catch (err) {
+        setStatus('clockStatus', err.message, 'error');
+    }
+}
+
+// ------------------------------------------------------------------ timesheets
+let timesheetRows = [];
+let adjusting = null; // the timesheet row being corrected
+
+function setDefaultTimesheetRange() {
+    // This week, Monday to Sunday
+    const now = new Date();
+    const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - ((now.getDay() + 6) % 7));
+    const sunday = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 6);
+    el('tsFrom').value = localDateString(monday);
+    el('tsTo').value = localDateString(sunday);
+}
+
+function hoursText(n) {
+    return n === null || n === undefined ? '' : `${Math.round(Number(n) * 100) / 100}h`;
+}
+
+function diffCell(scheduled, worked) {
+    const span = document.createElement('span');
+    if (worked === null || worked === undefined) return span;
+    const diff = Math.round((Number(worked) - Number(scheduled)) * 100) / 100;
+    span.textContent = diff === 0 ? '0' : `${diff > 0 ? '+' : ''}${diff}h`;
+    if (diff > 0) span.className = 'diff-over';
+    if (diff < 0) span.className = 'diff-under';
+    return span;
+}
+
+function timesheetBadge(status) {
+    const badge = document.createElement('span');
+    badge.className = `badge badge-${status.toLowerCase()}`;
+    badge.textContent = { NOT_STARTED: 'Not started', IN_PROGRESS: 'In progress', SUBMITTED: 'To approve', APPROVED: 'Approved' }[status] || status;
+    return badge;
+}
+
+function canReviewTimesheet(r) {
+    return isAdmin() || canReview(r);
+}
+
+async function loadTimesheets() {
+    const from = el('tsFrom').value;
+    const to = el('tsTo').value;
+    if (!from || !to) return setStatus('timesheetStatus', 'Choose a date range.', 'error');
+    const params = new URLSearchParams({ from, to });
+    if (isReviewer() && el('tsLocation').value) params.set('location_id', el('tsLocation').value);
+    try {
+        const { timesheets = [] } = await api(`/timesheets?${params}`);
+        timesheetRows = timesheets;
+        renderTimesheets();
+    } catch (err) {
+        if (err.message !== 'Not signed in') setStatus('timesheetStatus', err.message, 'error');
+    }
+}
+
+function renderTimesheets() {
+    if (timesheetRows.length === 0) {
+        setEmptyMessage('timesheetsTableBody', 12, 'No approved shifts in this period.');
+        el('tsTotalsWrap').classList.add('hidden');
+        return;
+    }
+    el('timesheetsTableBody').replaceChildren(...timesheetRows.map(r => {
+        const actions = document.createElement('div');
+        actions.className = 'actions';
+        if (canReviewTimesheet(r)) {
+            if (r.timesheet_status === 'SUBMITTED') actions.append(actionButton('Approve', '#22c55e', () => approveTimesheet(r)));
+            actions.append(actionButton('Correct', '#555', () => openAdjust(r)));
+        }
+        const status = document.createElement('div');
+        status.append(timesheetBadge(r.timesheet_status));
+        if (r.adjusted_by) {
+            const note = document.createElement('div');
+            note.className = 'reason';
+            note.textContent = `Corrected by ${r.adjusted_by}: ${r.adjust_note}`;
+            status.append(note);
+        }
+        const out = r.clock_out ? timeOf(r.clock_out) : (r.on_break_since ? 'on break' : '');
+        return makeRow([`${r.full_name} (${r.staff_id})`, r.date, r.location_name || '-', friendlyShiftType(r.shift_type),
+                        hoursText(r.hours), timeOf(r.clock_in), out,
+                        r.clock_in ? `${r.break_minutes}m` : '', hoursText(r.worked_hours), diffCell(r.hours, r.worked_hours),
+                        status, actions]);
+    }));
+
+    // Totals per person (only useful when there's more than one person)
+    const totals = new Map();
+    for (const r of timesheetRows) {
+        const t = totals.get(r.staff_id) || { name: `${r.full_name} (${r.staff_id})`, shifts: 0, scheduled: 0, worked: 0, pending: 0 };
+        t.shifts += 1;
+        t.scheduled += Number(r.hours);
+        t.worked += Number(r.worked_hours || 0);
+        if (r.timesheet_status === 'SUBMITTED') t.pending += 1;
+        totals.set(r.staff_id, t);
+    }
+    el('tsTotalsWrap').classList.toggle('hidden', !isReviewer());
+    el('tsTotalsBody').replaceChildren(...[...totals.values()].sort((a, b) => a.name.localeCompare(b.name)).map(t =>
+        makeRow([t.name, t.shifts, hoursText(t.scheduled), hoursText(t.worked), diffCell(t.scheduled, t.worked), t.pending || ''])
+    ));
+}
+
+async function approveTimesheet(r) {
+    try {
+        const result = await api('/timesheets/approve', { method: 'POST', body: JSON.stringify(shiftRef(r)) });
+        setStatus('timesheetStatus', result.message, 'success');
+        loadDashboardData();
+    } catch (err) {
+        setStatus('timesheetStatus', err.message, 'error');
+    }
+}
+
+// <input type="datetime-local"> works in local time without a timezone
+function toLocalInput(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    return `${localDateString(d)}T${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function openAdjust(r) {
+    adjusting = r;
+    el('adjustTitle').textContent = `Correct timesheet: ${r.full_name}, ${r.date} (${friendlyShiftType(r.shift_type)})`;
+    el('adjustIn').value = toLocalInput(r.clock_in);
+    el('adjustOut').value = toLocalInput(r.clock_out);
+    el('adjustBreak').value = r.break_minutes || 0;
+    el('adjustNote').value = '';
+    el('adjustPanel').classList.remove('hidden');
+    el('adjustPanel').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+function closeAdjust() {
+    adjusting = null;
+    el('adjustPanel').classList.add('hidden');
+}
+
+async function saveAdjustment() {
+    if (!el('adjustIn').value) return setStatus('timesheetStatus', 'Enter the clock-in time.', 'error');
+    const payload = {
+        ...shiftRef(adjusting),
+        clock_in: new Date(el('adjustIn').value).toISOString(),
+        break_minutes: Number(el('adjustBreak').value || 0),
+        note: el('adjustNote').value.trim(),
+    };
+    if (el('adjustOut').value) payload.clock_out = new Date(el('adjustOut').value).toISOString();
+    try {
+        const result = await api('/timesheets/adjust', { method: 'POST', body: JSON.stringify(payload) });
+        setStatus('timesheetStatus', result.message, 'success');
+        closeAdjust();
+        loadDashboardData();
+    } catch (err) {
+        setStatus('timesheetStatus', err.message, 'error');
+    }
+}
+
+// ------------------------------------------------------------------ CSV export (built in the browser)
+function csvCell(value) {
+    if (typeof value === 'number') return String(value); // numbers (incl. negative) stay numbers
+    let text = value === null || value === undefined ? '' : String(value);
+    // Stop spreadsheet apps treating typed-in text as a formula (CSV injection)
+    if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+    return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function localDateTime(iso) {
+    return iso ? toLocalInput(iso).replace('T', ' ') : '';
+}
+
+function exportTimesheetsCsv() {
+    if (timesheetRows.length === 0) return setStatus('timesheetStatus', 'Nothing to export for this period.', 'error');
+    const header = ['Staff ID', 'Name', 'Job title', 'Date', 'Location', 'Shift', 'Scheduled hours', 'Clock in', 'Clock out',
+                    'Break minutes', 'Worked hours', 'Difference', 'Timesheet status', 'Approved by', 'Corrected by', 'Correction note'];
+    const lines = timesheetRows.map(r => [
+        r.staff_id, r.full_name, r.job_title, r.date, r.location_name, friendlyShiftType(r.shift_type), r.hours,
+        localDateTime(r.clock_in), localDateTime(r.clock_out), r.clock_in ? Number(r.break_minutes) : '',
+        r.worked_hours === null || r.worked_hours === undefined ? '' : Number(r.worked_hours),
+        r.worked_hours === null || r.worked_hours === undefined ? '' : Math.round((r.worked_hours - r.hours) * 100) / 100,
+        r.timesheet_status, r.timesheet_approved_by || '', r.adjusted_by || '', r.adjust_note || '',
+    ]);
+    const csv = [header, ...lines].map(row => row.map(csvCell).join(',')).join('\r\n');
+    const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' }); // BOM so Excel reads UTF-8
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = `timesheets_${el('tsFrom').value}_to_${el('tsTo').value}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(link.href);
+    setStatus('timesheetStatus', `Exported ${timesheetRows.length} rows.`, 'success');
 }

@@ -112,3 +112,28 @@ tr:hover { background-color: #252525; }
 .checkbox { display: flex; align-items: center; gap: 6px; margin: 0; color: #ddd; font-size: 14px; cursor: pointer; }
 .checkbox input { width: auto; margin: 0; }
 select:disabled, input:disabled { opacity: 0.6; }
+
+/* clock in / out */
+.clock-list { display: flex; flex-direction: column; gap: 10px; }
+.clock-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+              background: #1a1a1a; border: 1px solid #333; border-radius: 6px; padding: 12px 14px; }
+.clock-item .what { font-weight: 600; color: #fff; }
+.clock-item .state { color: #aaa; font-size: 13px; margin-top: 3px; }
+.clock-item .actions .btn-small { padding: 9px 16px; font-size: 13px; }
+
+/* timesheets */
+.filter-row { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-end; margin-top: 10px; }
+.filter-row label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: #aaa; margin: 0; }
+.filter-row input, .filter-row select { margin: 0; min-width: 150px; }
+.btn-inline { width: auto; margin-top: 0; padding: 10px 18px; }
+.adjust-panel { border: 1px solid #FFD700; border-radius: 6px; padding: 14px; margin-top: 14px; background: #1a1a1a; }
+.adjust-panel h3 { margin: 0 0 6px; color: #FFD700; font-size: 16px; }
+.badge-not_started { background: rgba(160, 160, 160, 0.15); color: #aaa; border: 1px solid #666; }
+.badge-in_progress { background: rgba(255, 215, 0, 0.15); color: #FFD700; border: 1px solid #FFD700; }
+.badge-submitted { background: rgba(96, 165, 250, 0.15); color: #60a5fa; border: 1px solid #60a5fa; }
+.diff-over { color: #fbbf24; }
+.diff-under { color: #f87171; }
+#timesheetsTableBody td, #tsTotalsBody td { white-space: nowrap; }
+#tsTotalsWrap h3 { color: #FFD700; font-size: 16px; margin: 18px 0 8px; }
+#timesheetsTableBody td:nth-child(11) { white-space: normal; min-width: 140px; max-width: 220px; }
+#timesheetsTableBody td:first-child { white-space: normal; }

@@ -49,6 +49,10 @@ locals {
     "POST /shifts/review",
     "POST /shifts/update",
     "POST /shifts/cancel",
+    "POST /shifts/clock",
+    "GET /timesheets",
+    "POST /timesheets/adjust",
+    "POST /timesheets/approve",
   ]
 }
 
