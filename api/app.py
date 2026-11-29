@@ -28,6 +28,7 @@ SHIFT_ID_RE = re.compile(r"^[a-f0-9]{8,32}$")
 MAX_REASON_LEN = 300
 STAFF_ID_RE = re.compile(r"^[A-Z0-9_-]{2,32}$")
 MAX_NAME_LEN = 100
+EMAIL_RE = re.compile(r"^[^@\s<>\"']+@[^@\s<>\"']+\.[A-Za-z]{2,}$")
 
 
 # ---------------------------------------------------------------- helpers
@@ -89,6 +90,13 @@ def query_all(**kwargs):
         if not last_key:
             return items
         kwargs["ExclusiveStartKey"] = last_key
+
+
+def clean_email(value):
+    email = str(value or "").strip().lower()
+    if len(email) > 254 or not EMAIL_RE.match(email):
+        raise ApiError(400, "Please enter a valid email address.")
+    return email
 
 
 def clean_staff_id(value):
@@ -159,6 +167,7 @@ def list_staff(caller, body, query):
             "staff_id": item["StaffId"],
             "full_name": item.get("FullName", ""),
             "job_title": item.get("JobTitle", ""),
+            "email": item.get("Email", ""),
             "role": item.get("Role", "STAFF"),
             "is_active": item.get("IsActive", True),
         }
@@ -174,6 +183,7 @@ def create_staff(caller, body, query):
     job_title = str(body.get("job_title") or "").strip()[:MAX_NAME_LEN]
     role = str(body.get("role") or "STAFF").strip().upper()
     temp_password = str(body.get("password") or "")
+    email = clean_email(body.get("email"))
 
     if not full_name:
         raise ApiError(400, "Full name is required.")
@@ -192,6 +202,9 @@ def create_staff(caller, body, query):
             MessageAction="SUPPRESS",
             UserAttributes=[
                 {"Name": "name", "Value": full_name},
+                {"Name": "email", "Value": email},
+                # Set by an admin, so trusted; lets us send emails and (later) password resets.
+                {"Name": "email_verified", "Value": "true"},
                 {"Name": "custom:org_id", "Value": caller.org_id},
             ],
         )
@@ -215,6 +228,7 @@ def create_staff(caller, body, query):
                 "OrgId": caller.org_id,
                 "FullName": full_name,
                 "JobTitle": job_title,
+                "Email": email,
                 "Role": role,
                 "IsActive": True,
                 "CreatedAt": now_iso(),
@@ -227,6 +241,29 @@ def create_staff(caller, body, query):
         raise
 
     return response(201, {"message": f"Staff {staff_id} ({full_name}) registered as {role}."})
+
+
+def set_staff_email(caller, body, query):
+    require_admin(caller)
+    staff_id = clean_staff_id(body.get("staff_id"))
+    email = clean_email(body.get("email"))
+
+    # Must be someone in the caller's own organisation
+    if not table.get_item(Key=staff_profile_key(caller.org_id, staff_id)).get("Item"):
+        raise ApiError(404, f"Staff ID '{staff_id}' not found.")
+
+    # Cognito first: if it fails, nothing has changed yet.
+    cognito.admin_update_user_attributes(
+        UserPoolId=USER_POOL_ID,
+        Username=staff_id,
+        UserAttributes=[{"Name": "email", "Value": email}, {"Name": "email_verified", "Value": "true"}],
+    )
+    table.update_item(
+        Key=staff_profile_key(caller.org_id, staff_id),
+        UpdateExpression="SET Email = :e, UpdatedAt = :t, UpdatedBy = :by",
+        ExpressionAttributeValues={":e": email, ":t": now_iso(), ":by": caller.staff_id},
+    )
+    return response(200, {"message": f"Email for {staff_id} set to {email}."})
 
 
 def set_staff_status(caller, body, query):
@@ -602,6 +639,7 @@ ROUTES = {
     ("POST", "/volunteers"): create_staff,
     ("POST", "/volunteers/status"): set_staff_status,
     ("POST", "/volunteers/password"): reset_staff_password,
+    ("POST", "/volunteers/email"): set_staff_email,
     ("GET", "/shifts"): list_shifts,
     ("POST", "/shifts/log"): log_shift,
     ("POST", "/shifts/review"): review_shift,

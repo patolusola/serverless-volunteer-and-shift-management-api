@@ -183,11 +183,12 @@ async function addStaff() {
         staff_id: el('staffId').value.trim(),
         full_name: el('staffName').value.trim(),
         job_title: el('staffJobTitle').value.trim(),
+        email: el('staffEmail').value.trim(),
         role: el('staffRole').value,
         password: el('staffPassword').value,
     };
-    if (!payload.staff_id || !payload.full_name || !payload.password) {
-        setStatus('staffStatus', 'Staff ID, full name and temporary password are required.', 'error');
+    if (!payload.staff_id || !payload.full_name || !payload.email || !payload.password) {
+        setStatus('staffStatus', 'Staff ID, full name, email and temporary password are required.', 'error');
         return;
     }
 
@@ -195,7 +196,7 @@ async function addStaff() {
     try {
         const result = await api('/volunteers', { method: 'POST', body: JSON.stringify(payload) });
         setStatus('staffStatus', result.message, 'success');
-        for (const id of ['staffId', 'staffName', 'staffJobTitle', 'staffPassword']) el(id).value = '';
+        for (const id of ['staffId', 'staffName', 'staffJobTitle', 'staffEmail', 'staffPassword']) el(id).value = '';
         loadDashboardData();
     } catch (err) {
         setStatus('staffStatus', err.message, 'error');
@@ -343,6 +344,21 @@ async function resetStaffPassword(staffId) {
     }
 }
 
+async function setStaffEmail(staffId, currentEmail) {
+    const email = prompt(`Email address for ${staffId} (used for shift notifications):`, currentEmail || '');
+    if (email === null || email.trim() === '' || email.trim() === currentEmail) return;
+    try {
+        const result = await api('/volunteers/email', {
+            method: 'POST',
+            body: JSON.stringify({ staff_id: staffId, email: email.trim() }),
+        });
+        setStatus('staffStatus', result.message, 'success');
+        loadDashboardData();
+    } catch (err) {
+        alert(err.message);
+    }
+}
+
 function actionButton(label, color, onClick) {
     const btn = document.createElement('button');
     btn.textContent = label;
@@ -387,7 +403,7 @@ async function loadDashboardData() {
         try {
             const { volunteers = [] } = await api('/volunteers');
             if (volunteers.length === 0) {
-                setEmptyMessage('staffTableBody', 5, 'No staff registered.');
+                setEmptyMessage('staffTableBody', 6, 'No staff registered.');
             } else {
                 el('staffTableBody').replaceChildren(...volunteers.map(v => {
                     const active = v.is_active !== false;
@@ -397,12 +413,13 @@ async function loadDashboardData() {
                         actionButton(active ? 'Deactivate' : 'Activate', active ? '#ef4444' : '#22c55e',
                             () => toggleStaffStatus(v.staff_id, !active)),
                         actionButton('Reset password', '#555', () => resetStaffPassword(v.staff_id)),
+                        actionButton(v.email ? 'Change email' : 'Add email', '#555', () => setStaffEmail(v.staff_id, v.email)),
                     );
-                    return makeRow([v.staff_id, v.full_name, v.job_title, v.role, actions]);
+                    return makeRow([v.staff_id, v.full_name, v.job_title, v.email || '(none)', v.role, actions]);
                 }));
             }
         } catch (err) {
-            if (err.message !== 'Not signed in') setEmptyMessage('staffTableBody', 5, err.message, true);
+            if (err.message !== 'Not signed in') setEmptyMessage('staffTableBody', 6, err.message, true);
         }
     }
 

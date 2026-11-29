@@ -57,6 +57,7 @@
                 <input type="text" id="staffId" placeholder="Staff ID (e.g. 003)">
                 <input type="text" id="staffName" placeholder="Full Name">
                 <input type="text" id="staffJobTitle" placeholder="Job title (e.g. Cloud Engineer)">
+                <input type="email" id="staffEmail" placeholder="Email (for shift notifications)">
                 <label for="staffRole">Access level</label>
                 <select id="staffRole">
                     <option value="STAFF" selected>Staff - logs and sees own shifts</option>
@@ -96,12 +97,13 @@
                                 <th>Staff ID</th>
                                 <th>Full Name</th>
                                 <th>Job Title</th>
+                                <th>Email</th>
                                 <th>Access</th>
                                 <th>Actions</th>
                             </tr>
                         </thead>
                         <tbody id="staffTableBody">
-                            <tr><td colspan="5" class="empty-msg">Loading staff...</td></tr>
+                            <tr><td colspan="6" class="empty-msg">Loading staff...</td></tr>
                         </tbody>
                     </table>
                 </div>

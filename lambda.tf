@@ -51,6 +51,7 @@ resource "aws_iam_role_policy" "lambda_policy" {
           "cognito-idp:AdminEnableUser",
           "cognito-idp:AdminUserGlobalSignOut",
           "cognito-idp:AdminSetUserPassword",
+          "cognito-idp:AdminUpdateUserAttributes",
         ]
         Resource = aws_cognito_user_pool.staff.arn
       },

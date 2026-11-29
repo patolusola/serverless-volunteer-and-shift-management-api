@@ -44,6 +44,10 @@ resource "aws_dynamodb_table" "volunteer_table" {
   point_in_time_recovery {
     enabled = true
   }
+
+  # Publishes every change to a stream; the email notifier listens to it.
+  stream_enabled   = true
+  stream_view_type = "NEW_AND_OLD_IMAGES"
 }
 
 # NOTE: the hard-coded admin account that used to live here has been removed.

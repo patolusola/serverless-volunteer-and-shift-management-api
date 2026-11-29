@@ -19,7 +19,17 @@ concurrency:
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
+    env:
+      # Repository variable (Settings > Secrets and variables > Actions > Variables)
+      TF_VAR_sender_email: ${{ vars.SENDER_EMAIL }}
     steps:
+      - name: Check required settings
+        run: |
+          if [ -z "$TF_VAR_sender_email" ]; then
+            echo "::error::Set the SENDER_EMAIL repository variable (Settings > Secrets and variables > Actions > Variables)."
+            exit 1
+          fi
+
       - name: Checkout Code
         uses: actions/checkout@v4
 

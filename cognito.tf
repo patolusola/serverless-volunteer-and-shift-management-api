@@ -85,7 +85,7 @@ resource "aws_cognito_user_pool_client" "frontend" {
 
   prevent_user_existence_errors = "ENABLED"
 
-  read_attributes  = ["name", "custom:org_id"]
+  read_attributes  = ["name", "email", "email_verified", "custom:org_id"]
   write_attributes = ["name"] # org_id is deliberately NOT user-writable
 }
 
