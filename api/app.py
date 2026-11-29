@@ -1,4 +1,3 @@
-
 import json
 import os
 import re
@@ -9,16 +8,24 @@ from decimal import Decimal, InvalidOperation
 
 import boto3
 from boto3.dynamodb.conditions import Key
+from boto3.dynamodb.types import TypeSerializer
 from botocore.exceptions import ClientError
 
 dynamodb = boto3.resource("dynamodb")
 table = dynamodb.Table(os.environ.get("TABLE_NAME", "VolunteerManagement"))
+ddb_client = dynamodb.meta.client
+serializer = TypeSerializer()
 cognito = boto3.client("cognito-idp")
 USER_POOL_ID = os.environ.get("USER_POOL_ID", "")
 
 ROLES = {"ADMIN", "STAFF"}
 SHIFT_TYPES = {"MORNING_SHIFT", "AFTERNOON_SHIFT", "NIGHT_SHIFT"}
-SHIFT_STATUSES = {"SCHEDULED", "IN_PROGRESS", "COMPLETED"}
+SHIFT_STATUSES = {"PENDING", "APPROVED", "REJECTED", "CANCELLED"}
+ACTIVE_STATUSES = {"PENDING", "APPROVED"}
+# Shifts logged before the approval workflow existed count as approved.
+LEGACY_STATUS_MAP = {"SCHEDULED": "APPROVED", "IN_PROGRESS": "APPROVED", "COMPLETED": "APPROVED"}
+SHIFT_ID_RE = re.compile(r"^[a-f0-9]{8,32}$")
+MAX_REASON_LEN = 300
 STAFF_ID_RE = re.compile(r"^[A-Z0-9_-]{2,32}$")
 MAX_NAME_LEN = 100
 
@@ -277,6 +284,134 @@ def reset_staff_password(caller, body, query):
     return response(200, {"message": f"Temporary password set for {staff_id}. They'll choose a new one at next sign-in."})
 
 
+# ---------------------------------------------------------------- shifts
+#
+# Shift lifecycle
+#   staff logs a shift  -> PENDING   (waits for an admin)
+#   admin logs a shift  -> APPROVED
+#   admin reviews       -> APPROVED or REJECTED (with a reason)
+#   cancel              -> CANCELLED (staff: own pending only; admin: any active)
+#
+# Every change is written with a condition on the status we just read, so two
+# admins acting on the same shift at once can't overwrite each other.
+
+def parse_date(value):
+    shift_date = str(value or "").strip()
+    try:
+        date_cls.fromisoformat(shift_date)
+    except ValueError:
+        raise ApiError(400, "Date must be in YYYY-MM-DD format.")
+    return shift_date
+
+
+def parse_shift_type(value):
+    shift_type = str(value or "").strip().upper()
+    if shift_type not in SHIFT_TYPES:
+        raise ApiError(400, f"shift_type must be one of: {', '.join(sorted(SHIFT_TYPES))}.")
+    return shift_type
+
+
+def parse_hours(value):
+    try:
+        hours = Decimal(str(value))
+    except InvalidOperation:
+        raise ApiError(400, "Hours must be a number.")
+    if not hours.is_finite() or hours <= 0 or hours > 24:
+        raise ApiError(400, "Hours must be more than 0 and at most 24.")
+    return hours
+
+
+def parse_reason(value):
+    return str(value or "").strip()[:MAX_REASON_LEN]
+
+
+def effective_status(item):
+    status = item.get("Status", "PENDING")
+    return LEGACY_STATUS_MAP.get(status, status)
+
+
+def shift_key(org_id, staff_id, shift_date, shift_id):
+    return {"PK": staff_shifts_pk(org_id, staff_id), "SK": f"SHIFT#{shift_date}#{shift_id}"}
+
+
+def shift_to_json(item):
+    return {
+        "shift_id": item.get("ShiftId"),
+        "staff_id": item.get("StaffId"),
+        "full_name": item.get("FullName", ""),
+        "job_title": item.get("JobTitle", ""),
+        "date": item.get("Date"),
+        "shift_type": item.get("ShiftType"),
+        "hours": item.get("Hours", 0),
+        "status": effective_status(item),
+        "created_by": item.get("CreatedBy"),
+        "reviewed_by": item.get("ReviewedBy"),
+        "reason": item.get("RejectionReason") or item.get("CancelReason") or "",
+    }
+
+
+def find_active_duplicate(org_id, staff_id, shift_date, shift_type, exclude_shift_id=None):
+    """Same person, same day, same shift type, still pending/approved."""
+    items = query_all(
+        KeyConditionExpression=Key("PK").eq(staff_shifts_pk(org_id, staff_id))
+        & Key("SK").begins_with(f"SHIFT#{shift_date}#"),
+    )
+    for item in items:
+        if (
+            item.get("ShiftType") == shift_type
+            and effective_status(item) in ACTIVE_STATUSES
+            and item.get("ShiftId") != exclude_shift_id
+        ):
+            return item
+    return None
+
+
+def load_target_shift(caller, body):
+    """Find the shift a request refers to. Staff can only ever reach their own."""
+    if caller.is_admin:
+        staff_id = clean_staff_id(body.get("staff_id"))
+    else:
+        staff_id = caller.staff_id
+    shift_date = parse_date(body.get("date"))
+    shift_id = str(body.get("shift_id") or "").strip().lower()
+    if not SHIFT_ID_RE.match(shift_id):
+        raise ApiError(400, "shift_id is missing or invalid.")
+
+    item = table.get_item(Key=shift_key(caller.org_id, staff_id, shift_date, shift_id)).get("Item")
+    if not item:
+        raise ApiError(404, "Shift not found.")
+    return item
+
+
+def conditional_update(item, set_values, remove_fields=()):
+    """Update a shift only if its status hasn't changed since we read it."""
+    names = {"#s": "Status"}
+    values = {":current": item.get("Status", "PENDING")}
+    sets = []
+    for i, (field, value) in enumerate(set_values.items()):
+        names[f"#f{i}"] = field
+        values[f":v{i}"] = value
+        sets.append(f"#f{i} = :v{i}")
+    expression = "SET " + ", ".join(sets)
+    if remove_fields:
+        for j, field in enumerate(remove_fields):
+            names[f"#r{j}"] = field
+        expression += " REMOVE " + ", ".join(f"#r{j}" for j in range(len(remove_fields)))
+
+    try:
+        table.update_item(
+            Key={"PK": item["PK"], "SK": item["SK"]},
+            UpdateExpression=expression,
+            ConditionExpression="#s = :current",
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues=values,
+        )
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            raise ApiError(409, "This shift was changed by someone else. Refresh and try again.")
+        raise
+
+
 def log_shift(caller, body, query):
     # Staff can only log shifts for themselves; admins can log for anyone in their org.
     if caller.is_admin and body.get("staff_id"):
@@ -284,26 +419,9 @@ def log_shift(caller, body, query):
     else:
         staff_id = caller.staff_id
 
-    shift_date = str(body.get("date") or "").strip()
-    try:
-        date_cls.fromisoformat(shift_date)
-    except ValueError:
-        raise ApiError(400, "Date must be in YYYY-MM-DD format.")
-
-    shift_type = str(body.get("shift_type") or "").strip().upper()
-    if shift_type not in SHIFT_TYPES:
-        raise ApiError(400, f"shift_type must be one of: {', '.join(sorted(SHIFT_TYPES))}.")
-
-    try:
-        hours = Decimal(str(body.get("hours")))
-    except InvalidOperation:
-        raise ApiError(400, "Hours must be a number.")
-    if not hours.is_finite() or hours <= 0 or hours > 24:
-        raise ApiError(400, "Hours must be more than 0 and at most 24.")
-
-    status = str(body.get("status") or "SCHEDULED").strip().upper()
-    if status not in SHIFT_STATUSES:
-        raise ApiError(400, f"status must be one of: {', '.join(sorted(SHIFT_STATUSES))}.")
+    shift_date = parse_date(body.get("date"))
+    shift_type = parse_shift_type(body.get("shift_type"))
+    hours = parse_hours(body.get("hours"))
 
     profile = table.get_item(Key=staff_profile_key(caller.org_id, staff_id)).get("Item")
     if not profile:
@@ -311,29 +429,140 @@ def log_shift(caller, body, query):
     if profile.get("IsActive") is False:
         raise ApiError(400, f"Staff {staff_id} is deactivated.")
 
+    if find_active_duplicate(caller.org_id, staff_id, shift_date, shift_type):
+        raise ApiError(409, f"{staff_id} already has a {shift_type.replace('_', ' ').lower()} on {shift_date}.")
+
+    now = now_iso()
+    status = "APPROVED" if caller.is_admin else "PENDING"
     # A unique ID per shift means two shifts on the same day never overwrite each other.
     shift_id = uuid.uuid4().hex[:12]
-    table.put_item(
-        Item={
-            "PK": staff_shifts_pk(caller.org_id, staff_id),
-            "SK": f"SHIFT#{shift_date}#{shift_id}",
-            "GSI1PK": org_shifts_gsi_pk(caller.org_id),
-            "GSI1SK": f"{shift_date}#{staff_id}#{shift_id}",
-            "Type": "SHIFT",
-            "ShiftId": shift_id,
-            "OrgId": caller.org_id,
-            "StaffId": staff_id,
-            "FullName": profile.get("FullName", ""),
-            "JobTitle": profile.get("JobTitle", ""),
-            "Date": shift_date,
-            "ShiftType": shift_type,
-            "Hours": hours,
-            "Status": status,
-            "CreatedAt": now_iso(),
-            "CreatedBy": caller.staff_id,
-        },
-    )
-    return response(201, {"message": f"Shift logged for {profile.get('FullName')} ({staff_id}).", "shift_id": shift_id})
+    item = {
+        **shift_key(caller.org_id, staff_id, shift_date, shift_id),
+        "GSI1PK": org_shifts_gsi_pk(caller.org_id),
+        "GSI1SK": f"{shift_date}#{staff_id}#{shift_id}",
+        "Type": "SHIFT",
+        "ShiftId": shift_id,
+        "OrgId": caller.org_id,
+        "StaffId": staff_id,
+        "FullName": profile.get("FullName", ""),
+        "JobTitle": profile.get("JobTitle", ""),
+        "Date": shift_date,
+        "ShiftType": shift_type,
+        "Hours": hours,
+        "Status": status,
+        "CreatedAt": now,
+        "CreatedBy": caller.staff_id,
+    }
+    if caller.is_admin:
+        item["ReviewedBy"] = caller.staff_id
+        item["ReviewedAt"] = now
+    table.put_item(Item=item)
+
+    if status == "PENDING":
+        message = "Shift submitted. It will appear as approved once an admin reviews it."
+    else:
+        message = f"Shift added and approved for {profile.get('FullName')} ({staff_id})."
+    return response(201, {"message": message, "shift_id": shift_id, "status": status})
+
+
+def review_shift(caller, body, query):
+    require_admin(caller)
+    item = load_target_shift(caller, body)
+    decision = str(body.get("decision") or "").strip().upper()
+    if decision not in ("APPROVE", "REJECT"):
+        raise ApiError(400, "decision must be APPROVE or REJECT.")
+    reason = parse_reason(body.get("reason"))
+
+    if effective_status(item) != "PENDING":
+        raise ApiError(409, f"This shift is already {effective_status(item).lower()}.")
+
+    now = now_iso()
+    if decision == "APPROVE":
+        conditional_update(item, {"Status": "APPROVED", "ReviewedBy": caller.staff_id, "ReviewedAt": now},
+                           remove_fields=("RejectionReason",))
+        return response(200, {"message": f"Shift approved for {item.get('FullName')}."})
+
+    conditional_update(item, {"Status": "REJECTED", "ReviewedBy": caller.staff_id, "ReviewedAt": now,
+                              "RejectionReason": reason or "No reason given"})
+    return response(200, {"message": f"Shift rejected for {item.get('FullName')}."})
+
+
+def update_shift(caller, body, query):
+    item = load_target_shift(caller, body)
+    status = effective_status(item)
+    if caller.is_admin:
+        if status not in ACTIVE_STATUSES:
+            raise ApiError(409, f"A {status.lower()} shift can't be edited.")
+    elif status != "PENDING":
+        raise ApiError(403, "Only pending shifts can be edited. Ask an admin to change an approved shift.")
+
+    new_date = parse_date(body["new_date"]) if body.get("new_date") else item["Date"]
+    new_type = parse_shift_type(body["shift_type"]) if body.get("shift_type") else item["ShiftType"]
+    new_hours = parse_hours(body["hours"]) if body.get("hours") is not None else item["Hours"]
+
+    if (new_date, new_type, new_hours) == (item["Date"], item["ShiftType"], item["Hours"]):
+        raise ApiError(400, "Nothing to change.")
+    if (new_date, new_type) != (item["Date"], item["ShiftType"]) and find_active_duplicate(
+        caller.org_id, item["StaffId"], new_date, new_type, exclude_shift_id=item["ShiftId"]
+    ):
+        raise ApiError(409, f"{item['StaffId']} already has a {new_type.replace('_', ' ').lower()} on {new_date}.")
+
+    audit = {"UpdatedAt": now_iso(), "UpdatedBy": caller.staff_id}
+
+    if new_date == item["Date"]:
+        conditional_update(item, {"ShiftType": new_type, "Hours": new_hours, **audit})
+    else:
+        # The date is part of the key, so moving a shift to another day means
+        # writing a new item and deleting the old one - in one transaction, so
+        # we never end up with both or neither.
+        new_item = {
+            **item,
+            **shift_key(caller.org_id, item["StaffId"], new_date, item["ShiftId"]),
+            "GSI1SK": f"{new_date}#{item['StaffId']}#{item['ShiftId']}",
+            "Date": new_date,
+            "ShiftType": new_type,
+            "Hours": new_hours,
+            **audit,
+        }
+        try:
+            ddb_client.transact_write_items(TransactItems=[
+                {"Put": {
+                    "TableName": table.name,
+                    "Item": {k: serializer.serialize(v) for k, v in new_item.items()},
+                    "ConditionExpression": "attribute_not_exists(PK)",
+                }},
+                {"Delete": {
+                    "TableName": table.name,
+                    "Key": {"PK": serializer.serialize(item["PK"]), "SK": serializer.serialize(item["SK"])},
+                    "ConditionExpression": "#s = :current",
+                    "ExpressionAttributeNames": {"#s": "Status"},
+                    "ExpressionAttributeValues": {":current": serializer.serialize(item.get("Status", "PENDING"))},
+                }},
+            ])
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "TransactionCanceledException":
+                raise ApiError(409, "This shift was changed by someone else. Refresh and try again.")
+            raise
+
+    return response(200, {"message": "Shift updated.", "date": new_date})
+
+
+def cancel_shift(caller, body, query):
+    item = load_target_shift(caller, body)
+    status = effective_status(item)
+    if caller.is_admin:
+        if status not in ACTIVE_STATUSES:
+            raise ApiError(409, f"This shift is already {status.lower()}.")
+    elif status != "PENDING":
+        raise ApiError(403, "Only pending shifts can be cancelled. Ask an admin to cancel an approved shift.")
+
+    conditional_update(item, {
+        "Status": "CANCELLED",
+        "CancelledBy": caller.staff_id,
+        "CancelledAt": now_iso(),
+        "CancelReason": parse_reason(body.get("reason")) or f"Cancelled by {caller.staff_id}",
+    })
+    return response(200, {"message": "Shift cancelled."})
 
 
 def list_shifts(caller, body, query):
@@ -344,6 +573,10 @@ def list_shifts(caller, body, query):
         staff_id = clean_staff_id(requested)
     else:
         staff_id = None
+
+    status_filter = str(query.get("status") or "").strip().upper()
+    if status_filter and status_filter not in SHIFT_STATUSES:
+        raise ApiError(400, f"status must be one of: {', '.join(sorted(SHIFT_STATUSES))}.")
 
     if staff_id:
         items = query_all(
@@ -357,19 +590,9 @@ def list_shifts(caller, body, query):
             ScanIndexForward=False,
         )
 
-    shifts = [
-        {
-            "shift_id": item.get("ShiftId"),
-            "staff_id": item.get("StaffId"),
-            "full_name": item.get("FullName", ""),
-            "job_title": item.get("JobTitle", ""),
-            "date": item.get("Date"),
-            "shift_type": item.get("ShiftType"),
-            "hours": item.get("Hours", 0),
-            "status": item.get("Status", "SCHEDULED"),
-        }
-        for item in items
-    ]
+    shifts = [shift_to_json(item) for item in items]
+    if status_filter:
+        shifts = [s for s in shifts if s["status"] == status_filter]
     return response(200, {"shifts": shifts})
 
 
@@ -381,8 +604,10 @@ ROUTES = {
     ("POST", "/volunteers/password"): reset_staff_password,
     ("GET", "/shifts"): list_shifts,
     ("POST", "/shifts/log"): log_shift,
+    ("POST", "/shifts/review"): review_shift,
+    ("POST", "/shifts/update"): update_shift,
+    ("POST", "/shifts/cancel"): cancel_shift,
 }
-
 
 def lambda_handler(event, context):
     method = event.get("requestContext", {}).get("http", {}).get("method", "")

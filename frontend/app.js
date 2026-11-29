@@ -158,7 +158,11 @@ function showDashboard(user) {
     el('adminSection').classList.toggle('hidden', !isAdmin);
     el('rosterCard').classList.toggle('hidden', !isAdmin);
     el('shiftStaffIdWrap').classList.toggle('hidden', !isAdmin);
-    el('shiftsTableHeader').textContent = isAdmin ? 'All Logged Shifts (Admin Master View)' : 'My Shift History';
+    el('pendingCard').classList.toggle('hidden', !isAdmin);
+    el('shiftHint').textContent = isAdmin
+        ? 'Shifts you add are approved straight away.'
+        : 'Shifts you log are sent to an admin for approval.';
+    el('shiftsTableHeader').textContent = isAdmin ? 'All Shifts (Admin Master View)' : 'My Shifts';
 
     loadDashboardData();
 }
@@ -198,29 +202,114 @@ async function addStaff() {
     }
 }
 
-async function logShift() {
-    const payload = {
-        date: el('shiftDate').value,
-        shift_type: el('shiftType').value,
-        hours: Number(el('shiftHours').value),
-        status: el('shiftStatusSelect').value,
-    };
-    if (currentUser.role === 'ADMIN') payload.staff_id = el('shiftStaffId').value.trim();
+// ------------------------------------------------------------------ shifts: log / edit
+let editingShift = null; // the shift being edited, or null when logging a new one
 
-    if (!payload.date || !payload.hours || (currentUser.role === 'ADMIN' && !payload.staff_id)) {
+function friendlyShiftType(type) {
+    return { MORNING_SHIFT: 'Morning', AFTERNOON_SHIFT: 'Afternoon', NIGHT_SHIFT: 'Night' }[type] || type;
+}
+
+function shiftRef(s) {
+    return { staff_id: s.staff_id, date: s.date, shift_id: s.shift_id };
+}
+
+function startEdit(s) {
+    editingShift = s;
+    el('shiftFormTitle').textContent = `Edit shift: ${s.full_name}, ${s.date}`;
+    el('shiftStaffId').value = s.staff_id;
+    el('shiftStaffId').disabled = true;
+    el('shiftDate').value = s.date;
+    el('shiftType').value = s.shift_type;
+    el('shiftHours').value = s.hours;
+    el('saveShiftBtn').textContent = 'Save changes';
+    el('cancelEditBtn').classList.remove('hidden');
+    setStatus('shiftStatus', '', '');
+    el('shiftFormCard').scrollIntoView({ behavior: 'smooth' });
+}
+
+function cancelEdit() {
+    editingShift = null;
+    el('shiftFormTitle').textContent = 'Log Shift';
+    el('shiftStaffId').disabled = false;
+    el('shiftStaffId').value = '';
+    el('shiftHours').value = '';
+    el('saveShiftBtn').textContent = 'Log shift';
+    el('cancelEditBtn').classList.add('hidden');
+}
+
+async function saveShift() {
+    const date = el('shiftDate').value;
+    const hours = Number(el('shiftHours').value);
+    const shiftType = el('shiftType').value;
+    const isAdmin = currentUser.role === 'ADMIN';
+    const staffId = el('shiftStaffId').value.trim();
+
+    if (!date || !hours || (isAdmin && !editingShift && !staffId)) {
         setStatus('shiftStatus', 'Please enter all required shift fields.', 'error');
         return;
     }
 
-    setStatus('shiftStatus', 'Logging shift...', 'loading');
+    setStatus('shiftStatus', editingShift ? 'Saving changes...' : 'Logging shift...', 'loading');
     try {
-        const result = await api('/shifts/log', { method: 'POST', body: JSON.stringify(payload) });
+        let result;
+        if (editingShift) {
+            result = await api('/shifts/update', {
+                method: 'POST',
+                body: JSON.stringify({ ...shiftRef(editingShift), new_date: date, shift_type: shiftType, hours }),
+            });
+            cancelEdit();
+        } else {
+            const payload = { date, shift_type: shiftType, hours };
+            if (isAdmin) payload.staff_id = staffId;
+            result = await api('/shifts/log', { method: 'POST', body: JSON.stringify(payload) });
+            el('shiftStaffId').value = '';
+            el('shiftHours').value = '';
+        }
         setStatus('shiftStatus', result.message, 'success');
-        el('shiftStaffId').value = '';
-        el('shiftHours').value = '';
         loadDashboardData();
     } catch (err) {
         setStatus('shiftStatus', err.message, 'error');
+    }
+}
+
+// ------------------------------------------------------------------ shifts: review / cancel
+async function reviewShift(s, decision) {
+    let reason = '';
+    if (decision === 'REJECT') {
+        reason = prompt(`Reason for rejecting ${s.full_name}'s ${friendlyShiftType(s.shift_type).toLowerCase()} shift on ${s.date} (they will see this):`);
+        if (reason === null) return; // admin pressed Cancel
+    }
+    try {
+        const result = await api('/shifts/review', {
+            method: 'POST',
+            body: JSON.stringify({ ...shiftRef(s), decision, reason }),
+        });
+        setStatus('pendingStatus', result.message, 'success');
+        loadDashboardData();
+    } catch (err) {
+        setStatus('pendingStatus', err.message, 'error');
+    }
+}
+
+async function cancelShift(s) {
+    const isAdmin = currentUser.role === 'ADMIN';
+    let reason = '';
+    if (isAdmin && s.staff_id !== currentUser.staff_id) {
+        reason = prompt(`Cancel ${s.full_name}'s shift on ${s.date}? Optional reason (they will see this):`);
+        if (reason === null) return;
+    } else if (!confirm(`Cancel your ${friendlyShiftType(s.shift_type).toLowerCase()} shift on ${s.date}?`)) {
+        return;
+    }
+    try {
+        const result = await api('/shifts/cancel', {
+            method: 'POST',
+            body: JSON.stringify({ ...shiftRef(s), reason }),
+        });
+        setStatus('shiftsStatus', result.message, 'success');
+        if (editingShift && editingShift.shift_id === s.shift_id) cancelEdit();
+        loadDashboardData();
+    } catch (err) {
+        setStatus('shiftsStatus', err.message, 'error');
     }
 }
 
@@ -263,6 +352,34 @@ function actionButton(label, color, onClick) {
     return btn;
 }
 
+function statusCell(s) {
+    const wrap = document.createElement('div');
+    const badge = document.createElement('span');
+    badge.className = `badge badge-${s.status.toLowerCase()}`;
+    badge.textContent = s.status.charAt(0) + s.status.slice(1).toLowerCase();
+    wrap.appendChild(badge);
+    if (s.reason && (s.status === 'REJECTED' || s.status === 'CANCELLED')) {
+        const note = document.createElement('div');
+        note.className = 'reason';
+        note.textContent = s.reason;
+        wrap.appendChild(note);
+    }
+    return wrap;
+}
+
+function shiftActions(s, isAdmin) {
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    const canChange = isAdmin ? ['PENDING', 'APPROVED'].includes(s.status) : s.status === 'PENDING';
+    if (canChange) {
+        actions.append(
+            actionButton('Edit', '#555', () => startEdit(s)),
+            actionButton('Cancel', '#ef4444', () => cancelShift(s)),
+        );
+    }
+    return actions;
+}
+
 async function loadDashboardData() {
     const isAdmin = currentUser.role === 'ADMIN';
 
@@ -291,14 +408,38 @@ async function loadDashboardData() {
 
     try {
         const { shifts = [] } = await api('/shifts');
+
+        // Pending approvals panel (admins only)
+        if (isAdmin) {
+            const pending = shifts.filter(s => s.status === 'PENDING');
+            el('pendingCount').textContent = pending.length;
+            if (pending.length === 0) {
+                setEmptyMessage('pendingTableBody', 6, 'Nothing waiting for approval.');
+            } else {
+                el('pendingTableBody').replaceChildren(...pending.map(s => {
+                    const actions = document.createElement('div');
+                    actions.className = 'actions';
+                    actions.append(
+                        actionButton('Approve', '#22c55e', () => reviewShift(s, 'APPROVE')),
+                        actionButton('Reject', '#ef4444', () => reviewShift(s, 'REJECT')),
+                    );
+                    return makeRow([s.staff_id, s.full_name, s.date, friendlyShiftType(s.shift_type), s.hours, actions]);
+                }));
+            }
+        }
+
         if (shifts.length === 0) {
             setEmptyMessage('shiftsTableBody', 7, 'No shifts found.');
         } else {
             el('shiftsTableBody').replaceChildren(...shifts.map(s =>
-                makeRow([s.staff_id, s.full_name, s.job_title, s.date, s.shift_type, s.hours, s.status])
+                makeRow([s.staff_id, s.full_name, s.date, friendlyShiftType(s.shift_type), s.hours,
+                         statusCell(s), shiftActions(s, isAdmin)])
             ));
         }
     } catch (err) {
-        if (err.message !== 'Not signed in') setEmptyMessage('shiftsTableBody', 7, 'Error loading shifts.', true);
+        if (err.message !== 'Not signed in') {
+            setEmptyMessage('shiftsTableBody', 7, 'Error loading shifts.', true);
+            if (isAdmin) setEmptyMessage('pendingTableBody', 6, 'Error loading shifts.', true);
+        }
     }
 }

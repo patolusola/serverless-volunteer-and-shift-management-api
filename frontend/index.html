@@ -28,7 +28,30 @@
                 <button class="btn-logout" onclick="logout()">Logout</button>
             </div>
 
-            <!-- add staff - admin access oonly -->
+            <!-- pending approvals - admin only -->
+            <div id="pendingCard" class="card hidden">
+                <h2>Pending Approvals <span id="pendingCount" class="count">0</span></h2>
+                <div id="pendingStatus" class="status"></div>
+                <div class="table-wrapper">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Staff ID</th>
+                                <th>Full Name</th>
+                                <th>Date</th>
+                                <th>Shift</th>
+                                <th>Hours</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="pendingTableBody">
+                            <tr><td colspan="6" class="empty-msg">Loading...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- add staff - admin access only -->
             <div id="adminSection" class="card hidden">
                 <h2>Add New Staff Member</h2>
                 <input type="text" id="staffId" placeholder="Staff ID (e.g. 003)">
@@ -45,8 +68,9 @@
             </div>
 
             <!-- log shift form -->
-            <div class="card">
-                <h2>Log Shift</h2>
+            <div id="shiftFormCard" class="card">
+                <h2 id="shiftFormTitle">Log Shift</h2>
+                <p id="shiftHint" class="hint"></p>
                 <div id="shiftStaffIdWrap" class="hidden">
                     <input type="text" id="shiftStaffId" placeholder="Staff ID">
                 </div>
@@ -56,13 +80,9 @@
                     <option value="AFTERNOON_SHIFT">Afternoon Shift</option>
                     <option value="NIGHT_SHIFT">Night Shift</option>
                 </select>
-                <input type="number" id="shiftHours" placeholder="Hours Worked">
-                <select id="shiftStatusSelect">
-                    <option value="SCHEDULED">Scheduled</option>
-                    <option value="IN_PROGRESS">In Progress</option>
-                    <option value="COMPLETED" selected>Completed</option>
-                </select>
-                <button onclick="logShift()">Log Hours</button>
+                <input type="number" id="shiftHours" placeholder="Hours" min="0.5" max="24" step="0.5">
+                <button id="saveShiftBtn" onclick="saveShift()">Log shift</button>
+                <button id="cancelEditBtn" class="btn-secondary hidden" onclick="cancelEdit()">Cancel edit</button>
                 <div id="shiftStatus" class="status"></div>
             </div>
 
@@ -89,18 +109,19 @@
 
             <!-- shift table -->
             <div class="card">
-                <h2 id="shiftsTableHeader">Logged Shifts</h2>
+                <h2 id="shiftsTableHeader">Shifts</h2>
+                <div id="shiftsStatus" class="status"></div>
                 <div class="table-wrapper">
                     <table>
                         <thead>
                             <tr>
                                 <th>Staff ID</th>
                                 <th>Full Name</th>
-                                <th>Job Title</th>
                                 <th>Date</th>
                                 <th>Shift</th>
                                 <th>Hours</th>
                                 <th>Status</th>
+                                <th>Actions</th>
                             </tr>
                         </thead>
                         <tbody id="shiftsTableBody">
