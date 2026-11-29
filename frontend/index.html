@@ -28,7 +28,7 @@
                 <button class="btn-logout" onclick="logout()">Logout</button>
             </div>
 
-            <!-- pending approvals - admin only -->
+            <!-- pending approvals - admins and managers -->
             <div id="pendingCard" class="card hidden">
                 <h2>Pending Approvals <span id="pendingCount" class="count">0</span></h2>
                 <div id="pendingStatus" class="status"></div>
@@ -39,42 +39,75 @@
                                 <th>Staff ID</th>
                                 <th>Full Name</th>
                                 <th>Date</th>
+                                <th>Location</th>
                                 <th>Shift</th>
                                 <th>Hours</th>
                                 <th>Actions</th>
                             </tr>
                         </thead>
                         <tbody id="pendingTableBody">
-                            <tr><td colspan="6" class="empty-msg">Loading...</td></tr>
+                            <tr><td colspan="7" class="empty-msg">Loading...</td></tr>
                         </tbody>
                     </table>
                 </div>
             </div>
 
-            <!-- add staff - admin access only -->
-            <div id="adminSection" class="card hidden">
-                <h2>Add New Staff Member</h2>
+            <!-- locations - admins only -->
+            <div id="locationsCard" class="card hidden">
+                <h2>Locations</h2>
+                <div class="inline-form">
+                    <input type="text" id="newLocationName" placeholder="New location name (e.g. Ikeja Branch)">
+                    <button onclick="addLocation()">Add location</button>
+                </div>
+                <div id="locationsStatus" class="status"></div>
+                <div class="table-wrapper">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Name</th>
+                                <th>Status</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="locationsTableBody">
+                            <tr><td colspan="3" class="empty-msg">Loading...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- add / edit staff - admins and managers -->
+            <div id="staffFormCard" class="card hidden">
+                <h2 id="staffFormTitle">Add New Staff Member</h2>
                 <input type="text" id="staffId" placeholder="Staff ID (e.g. 003)">
                 <input type="text" id="staffName" placeholder="Full Name">
-                <input type="text" id="staffJobTitle" placeholder="Job title (e.g. Cloud Engineer)">
-                <input type="email" id="staffEmail" placeholder="Email (for shift notifications)">
+                <input type="text" id="staffJobTitle" placeholder="Job title (e.g. Nurse)">
+                <div id="staffCreateOnly">
+                    <input type="email" id="staffEmail" placeholder="Email (for shift notifications)">
+                    <input type="password" id="staffPassword" placeholder="Temporary password (min 10 chars, A-z + number)">
+                </div>
                 <label for="staffRole">Access level</label>
                 <select id="staffRole">
-                    <option value="STAFF" selected>Staff - logs and sees own shifts</option>
-                    <option value="ADMIN">Admin - manages staff and all shifts</option>
+                    <option value="STAFF" selected>Staff - requests and sees own shifts</option>
+                    <option value="MANAGER">Manager - runs the locations ticked below</option>
+                    <option value="ADMIN">Admin - manages the whole organisation</option>
                 </select>
-                <input type="password" id="staffPassword" placeholder="Temporary password (min 10 chars, A-z + number)">
-                <button onclick="addStaff()">Register Staff</button>
+                <label>Locations</label>
+                <div id="staffLocations" class="checkbox-list"></div>
+                <button id="saveStaffBtn" onclick="saveStaff()">Register Staff</button>
+                <button id="cancelStaffEditBtn" class="btn-secondary hidden" onclick="cancelStaffEdit()">Cancel edit</button>
                 <div id="staffStatus" class="status"></div>
             </div>
 
-            <!-- log shift form -->
+            <!-- log / edit shift form -->
             <div id="shiftFormCard" class="card">
                 <h2 id="shiftFormTitle">Log Shift</h2>
                 <p id="shiftHint" class="hint"></p>
                 <div id="shiftStaffIdWrap" class="hidden">
-                    <input type="text" id="shiftStaffId" placeholder="Staff ID">
+                    <input type="text" id="shiftStaffId" placeholder="Staff ID (leave empty for yourself)">
                 </div>
+                <label for="shiftLocation">Location</label>
+                <select id="shiftLocation"></select>
                 <input type="date" id="shiftDate">
                 <select id="shiftType">
                     <option value="MORNING_SHIFT">Morning Shift</option>
@@ -87,9 +120,9 @@
                 <div id="shiftStatus" class="status"></div>
             </div>
 
-            <!-- staff table (admin only access) -->
-            <div id="rosterCard" class="card">
-                <h2>Registered Staff Roster</h2>
+            <!-- staff roster - admins and managers -->
+            <div id="rosterCard" class="card hidden">
+                <h2 id="rosterTitle">Registered Staff Roster</h2>
                 <div class="table-wrapper">
                     <table>
                         <thead>
@@ -99,11 +132,12 @@
                                 <th>Job Title</th>
                                 <th>Email</th>
                                 <th>Access</th>
+                                <th>Locations</th>
                                 <th>Actions</th>
                             </tr>
                         </thead>
                         <tbody id="staffTableBody">
-                            <tr><td colspan="6" class="empty-msg">Loading staff...</td></tr>
+                            <tr><td colspan="7" class="empty-msg">Loading staff...</td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -112,6 +146,10 @@
             <!-- shift table -->
             <div class="card">
                 <h2 id="shiftsTableHeader">Shifts</h2>
+                <div id="shiftsFilterWrap" class="hidden">
+                    <label for="shiftsLocationFilter">Show location</label>
+                    <select id="shiftsLocationFilter" onchange="renderShifts()"></select>
+                </div>
                 <div id="shiftsStatus" class="status"></div>
                 <div class="table-wrapper">
                     <table>
@@ -120,6 +158,7 @@
                                 <th>Staff ID</th>
                                 <th>Full Name</th>
                                 <th>Date</th>
+                                <th>Location</th>
                                 <th>Shift</th>
                                 <th>Hours</th>
                                 <th>Status</th>
@@ -127,7 +166,7 @@
                             </tr>
                         </thead>
                         <tbody id="shiftsTableBody">
-                            <tr><td colspan="7" class="empty-msg">Loading shifts...</td></tr>
+                            <tr><td colspan="8" class="empty-msg">Loading shifts...</td></tr>
                         </tbody>
                     </table>
                 </div>

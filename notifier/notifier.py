@@ -1,3 +1,14 @@
+"""Email notifier.
+
+Triggered by the DynamoDB stream of the VolunteerManagement table. Every time
+a shift or staff profile is written, this function decides whether anyone
+should hear about it and sends the email through Amazon SES.
+
+Because it runs separately from the API, a slow or failing email never slows
+down or breaks the app. Records that keep failing end up in an SQS
+dead-letter queue instead of being lost.
+"""
+
 import html
 import os
 from datetime import date as date_cls
@@ -42,7 +53,7 @@ def status_of(item):
 
 
 def describe_shift(item):
-    """e.g. 'Morning shift on Tue 1 Dec 2026 (8 hours)'"""
+    """e.g. 'Morning shift at Ikeja on Tue 1 Dec 2026 (8 hours)'"""
     try:
         day = date_cls.fromisoformat(item.get("Date", "")).strftime("%a %-d %b %Y")
     except ValueError:
@@ -50,7 +61,8 @@ def describe_shift(item):
     hours = item.get("Hours", 0)
     hours_text = f"{int(hours)}" if hours == int(hours) else f"{float(hours):g}"
     shift_name = SHIFT_NAMES.get(item.get("ShiftType"), item.get("ShiftType", ""))
-    return f"{shift_name} shift on {day} ({hours_text} hours)"
+    where = f" at {item['LocationName']}" if item.get("LocationName") else ""
+    return f"{shift_name} shift{where} on {day} ({hours_text} hours)"
 
 
 def details_changed(old, new):
@@ -59,7 +71,8 @@ def details_changed(old, new):
 
 # ---------------------------------------------------------------- decisions
 # Each notification is (audience, subject, message). audience is "staff"
-# (the person the record belongs to) or "admins" (every active admin in the org).
+# (the person the record belongs to) or "reviewers" (active admins, plus the
+# active managers of the shift's location).
 
 def decide(event_name, old, new):
     record_type = new.get("Type")
@@ -84,7 +97,7 @@ def decide(event_name, old, new):
         if not new.get("UpdatedAt"):
             # A brand-new shift
             if status == "PENDING":
-                notes.append(("admins", f"Shift request from {new.get('FullName')}",
+                notes.append(("reviewers", f"Shift request from {new.get('FullName')}",
                               f"{new.get('FullName')} ({staff_id}) has requested a {shift}. "
                               "It is waiting for your approval."))
             elif status == "APPROVED" and new.get("CreatedBy") != staff_id:
@@ -124,14 +137,20 @@ def staff_email(org_id, staff_id):
     return [profile["Email"]] if profile.get("Email") else []
 
 
-def admin_emails(org_id):
+def reviewer_emails(org_id, location_id, exclude_staff_id):
+    """Active admins, plus active managers of this location - but never the
+    person who made the request (e.g. a manager requesting their own shift)."""
     emails, kwargs = [], {
         "KeyConditionExpression": Key("PK").eq(f"ORG#{org_id}") & Key("SK").begins_with("STAFF#")
     }
     while True:
         result = table.query(**kwargs)
         for item in result.get("Items", []):
-            if item.get("Role") == "ADMIN" and item.get("IsActive") is not False and item.get("Email"):
+            if item.get("IsActive") is False or not item.get("Email") or item.get("StaffId") == exclude_staff_id:
+                continue
+            is_admin = item.get("Role") == "ADMIN"
+            is_site_manager = item.get("Role") == "MANAGER" and location_id in (item.get("LocationIds") or [])
+            if is_admin or is_site_manager:
                 emails.append(item["Email"])
         if not result.get("LastEvaluatedKey"):
             return emails
@@ -190,7 +209,7 @@ def process_record(record):
         if audience == "staff":
             recipients = staff_email(org_id, new.get("StaffId"))
         else:
-            recipients = admin_emails(org_id)
+            recipients = reviewer_emails(org_id, new.get("LocationId"), new.get("StaffId"))
         for address in sorted(set(recipients)):
             send_email(address, subject, message)
 

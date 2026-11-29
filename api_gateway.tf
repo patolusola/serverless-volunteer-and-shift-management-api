@@ -35,8 +35,12 @@ locals {
   # The old POST /login route is gone - Cognito handles sign-in now.
   api_routes = [
     "GET /me",
+    "GET /locations",
+    "POST /locations",
+    "POST /locations/update",
     "GET /volunteers",
     "POST /volunteers",
+    "POST /volunteers/update",
     "POST /volunteers/status",
     "POST /volunteers/password",
     "POST /volunteers/email",

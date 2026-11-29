@@ -98,13 +98,19 @@ resource "aws_cognito_user_pool_domain" "staff" {
 resource "aws_cognito_user_group" "admin" {
   name         = "ADMIN"
   user_pool_id = aws_cognito_user_pool.staff.id
-  description  = "Can manage staff and see/edit every shift in their organisation"
+  description  = "Manages locations, staff and every shift in their organisation"
+}
+
+resource "aws_cognito_user_group" "manager" {
+  name         = "MANAGER"
+  user_pool_id = aws_cognito_user_pool.staff.id
+  description  = "Manages the staff and shifts at their assigned locations"
 }
 
 resource "aws_cognito_user_group" "staff" {
   name         = "STAFF"
   user_pool_id = aws_cognito_user_pool.staff.id
-  description  = "Can log and view their own shifts"
+  description  = "Requests and views their own shifts"
 }
 
 output "cognito_user_pool_id" {
