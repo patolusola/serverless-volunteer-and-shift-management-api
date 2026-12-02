@@ -592,6 +592,7 @@ function renderShifts() {
 function renderPending() {
     const pending = allShifts.filter(s => s.status === 'PENDING' && canReview(s));
     el('pendingCount').textContent = pending.length;
+    updatePendingTotal();
     if (pending.length === 0) return setEmptyMessage('pendingTableBody', 7, 'Nothing waiting for approval.');
     el('pendingTableBody').replaceChildren(...pending.map(s => {
         const actions = document.createElement('div');
@@ -634,6 +635,7 @@ async function loadRoster() {
 async function loadDashboardData() {
     if (isAdmin()) loadLocations();
     if (isReviewer()) loadRoster();
+    if (isReviewer()) loadPendingTimesheets();
     loadTimesheets();
 
     try {
@@ -774,7 +776,7 @@ function diffCell(scheduled, worked) {
 function timesheetBadge(status) {
     const badge = document.createElement('span');
     badge.className = `badge badge-${status.toLowerCase()}`;
-    badge.textContent = { NOT_STARTED: 'Not started', IN_PROGRESS: 'In progress', SUBMITTED: 'To approve', APPROVED: 'Approved' }[status] || status;
+    badge.textContent = { NOT_STARTED: 'Not started', IN_PROGRESS: 'In progress', SUBMITTED: 'Awaiting approval', APPROVED: 'Approved' }[status] || status;
     return badge;
 }
 
@@ -799,18 +801,13 @@ async function loadTimesheets() {
 
 function renderTimesheets() {
     if (timesheetRows.length === 0) {
-        setEmptyMessage('timesheetsTableBody', 12, 'No approved shifts in this period.');
+        setEmptyMessage('timesheetsTableBody', 8, 'No approved shifts in this period.');
         el('tsTotalsWrap').classList.add('hidden');
         return;
     }
     el('timesheetsTableBody').replaceChildren(...timesheetRows.map(r => {
-        const actions = document.createElement('div');
-        actions.className = 'actions';
-        if (canReviewTimesheet(r)) {
-            if (r.timesheet_status === 'SUBMITTED') actions.append(actionButton('Approve', '#22c55e', () => approveTimesheet(r)));
-            actions.append(actionButton('Correct', '#555', () => openAdjust(r)));
-        }
         const status = document.createElement('div');
+        status.className = 'status-cell';
         status.append(timesheetBadge(r.timesheet_status));
         if (r.adjusted_by) {
             const note = document.createElement('div');
@@ -818,12 +815,20 @@ function renderTimesheets() {
             note.textContent = `Corrected by ${r.adjusted_by}: ${r.adjust_note}`;
             status.append(note);
         }
+        const actions = timesheetActions(r);
+        if (actions.childElementCount) status.append(actions);
+
         const out = r.clock_out ? timeOf(r.clock_out) : (r.on_break_since ? 'on break' : '');
-        return makeRow([`${r.full_name} (${r.staff_id})`, r.date, r.location_name || '-', friendlyShiftType(r.shift_type),
-                        hoursText(r.hours), timeWithDistance(timeOf(r.clock_in), r.clock_in_distance_m),
-                        timeWithDistance(out, r.clock_out_distance_m),
-                        r.clock_in ? `${r.break_minutes}m` : '', hoursText(r.worked_hours), diffCell(r.hours, r.worked_hours),
-                        status, actions]);
+        return makeRow([
+            withSub(r.full_name, r.staff_id),
+            r.date,
+            withSub(friendlyShiftType(r.shift_type), [r.location_name, `${hoursText(r.hours)} scheduled`].filter(Boolean).join(' · ')),
+            timeWithDistance(timeOf(r.clock_in), r.clock_in_distance_m),
+            timeWithDistance(out, r.clock_out_distance_m),
+            r.clock_in ? `${r.break_minutes}m` : '',
+            workedCell(r),
+            status,
+        ]);
     }));
 
     // Totals per person (only useful when there's more than one person)
@@ -842,13 +847,80 @@ function renderTimesheets() {
     ));
 }
 
+function withSub(main, sub) {
+    const wrap = document.createElement('div');
+    wrap.append(main ?? '');
+    if (sub) {
+        const s = document.createElement('div');
+        s.className = 'cell-sub';
+        s.textContent = sub;
+        wrap.append(s);
+    }
+    return wrap;
+}
+
+function workedCell(r) {
+    const wrap = document.createElement('div');
+    wrap.append(hoursText(r.worked_hours));
+    if (r.worked_hours !== null && r.worked_hours !== undefined) {
+        const d = diffCell(r.hours, r.worked_hours);
+        d.classList.add('cell-sub');
+        d.style.display = 'block';
+        wrap.append(d);
+    }
+    return wrap;
+}
+
+function timesheetActions(r) {
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    if (canReviewTimesheet(r)) {
+        if (r.timesheet_status === 'SUBMITTED') actions.append(actionButton('Approve', '#22c55e', () => approveTimesheet(r)));
+        actions.append(actionButton('Correct', '#555', () => openAdjust(r)));
+    }
+    return actions;
+}
+
+// Timesheets waiting for approval (last 31 days), shown in the Pending Approvals panel
+let pendingTimesheets = [];
+async function loadPendingTimesheets() {
+    const to = new Date();
+    to.setDate(to.getDate() + 1);
+    const from = new Date();
+    from.setDate(from.getDate() - 31);
+    try {
+        const { timesheets = [] } = await api(`/timesheets?${new URLSearchParams({ from: localDateString(from), to: localDateString(to) })}`);
+        pendingTimesheets = timesheets.filter(r => r.timesheet_status === 'SUBMITTED' && canReviewTimesheet(r) &&
+            !(currentUser.role === 'MANAGER' && r.staff_id === currentUser.staff_id));
+        el('tsPendingCount').textContent = pendingTimesheets.length;
+        updatePendingTotal();
+        if (pendingTimesheets.length === 0) return setEmptyMessage('tsPendingBody', 6, 'No timesheets waiting for approval.');
+        el('tsPendingBody').replaceChildren(...pendingTimesheets.map(r => makeRow([
+            withSub(r.full_name, r.staff_id),
+            r.date,
+            withSub(friendlyShiftType(r.shift_type), r.location_name),
+            `${timeOf(r.clock_in)} – ${timeOf(r.clock_out)}`,
+            workedCell(r),
+            timesheetActions(r),
+        ])));
+    } catch (err) {
+        if (err.message !== 'Not signed in') setEmptyMessage('tsPendingBody', 6, err.message, true);
+    }
+}
+
+function updatePendingTotal() {
+    el('pendingTotal').textContent = Number(el('pendingCount').textContent || 0) + pendingTimesheets.length;
+}
+
 async function approveTimesheet(r) {
     try {
         const result = await api('/timesheets/approve', { method: 'POST', body: JSON.stringify(shiftRef(r)) });
         setStatus('timesheetStatus', result.message, 'success');
+        setStatus('pendingStatus', result.message, 'success');
         loadDashboardData();
     } catch (err) {
         setStatus('timesheetStatus', err.message, 'error');
+        setStatus('pendingStatus', err.message, 'error');
     }
 }
 

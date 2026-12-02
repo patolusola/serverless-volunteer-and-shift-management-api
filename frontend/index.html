@@ -37,8 +37,9 @@
 
             <!-- pending approvals - admins and managers -->
             <div id="pendingCard" class="card hidden">
-                <h2>Pending Approvals <span id="pendingCount" class="count">0</span></h2>
+                <h2>Pending Approvals <span id="pendingTotal" class="count">0</span></h2>
                 <div id="pendingStatus" class="status"></div>
+                <h3 class="sub-heading">Shift requests <span id="pendingCount" class="count count-small">0</span></h3>
                 <div class="table-wrapper">
                     <table>
                         <thead>
@@ -54,6 +55,26 @@
                         </thead>
                         <tbody id="pendingTableBody">
                             <tr><td colspan="7" class="empty-msg">Loading...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <h3 class="sub-heading">Timesheets (hours worked) <span id="tsPendingCount" class="count count-small">0</span></h3>
+                <p class="hint">Clocked-out shifts from the last 31 days whose hours haven't been approved yet.</p>
+                <div class="table-wrapper">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Staff</th>
+                                <th>Date</th>
+                                <th>Shift</th>
+                                <th>In – Out</th>
+                                <th>Worked</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="tsPendingBody">
+                            <tr><td colspan="6" class="empty-msg">Loading...</td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -205,20 +226,16 @@
                             <tr>
                                 <th>Staff</th>
                                 <th>Date</th>
-                                <th>Location</th>
                                 <th>Shift</th>
-                                <th>Scheduled</th>
                                 <th>In</th>
                                 <th>Out</th>
                                 <th>Break</th>
                                 <th>Worked</th>
-                                <th>Diff</th>
                                 <th>Status</th>
-                                <th>Actions</th>
                             </tr>
                         </thead>
                         <tbody id="timesheetsTableBody">
-                            <tr><td colspan="12" class="empty-msg">Loading...</td></tr>
+                            <tr><td colspan="8" class="empty-msg">Loading...</td></tr>
                         </tbody>
                     </table>
                 </div>
