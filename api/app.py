@@ -1,4 +1,31 @@
+"""Shift Manager API (single Lambda behind an HTTP API Gateway).
+
+Security model
+--------------
+* API Gateway's JWT authorizer rejects any request without a valid Cognito
+  token, so every request that reaches this function is signed in.
+* The caller's identity and organisation come ONLY from the verified token
+  claims - never from the request body or query string.
+* The caller's role and locations are read from their profile on every
+  request, so deactivation and role changes take effect immediately.
+
+Timesheets
+----------
+* People clock in/out (and take breaks) on their own approved shifts.
+* Admins and location managers correct times (with a note) and approve
+  timesheets for payroll. Managers can't approve their own.
+
+Roles
+-----
+* ADMIN   - the whole organisation: locations, staff, every shift.
+* MANAGER - only the locations they are assigned to: the staff and shifts there.
+            A manager can't approve their own shift.
+* STAFF   - only themselves: request shifts at their own locations, and edit or
+            cancel their own pending shifts.
+"""
+
 import json
+import math
 import os
 import re
 import uuid
@@ -31,6 +58,12 @@ EMAIL_RE = re.compile(r"^[^@\s<>\"']+@[^@\s<>\"']+\.[A-Za-z]{2,}$")
 MAX_NAME_LEN = 100
 MAX_LOCATION_NAME_LEN = 60
 MAX_REASON_LEN = 300
+# Geofencing
+DEFAULT_GEOFENCE_RADIUS_M = 200
+MIN_GEOFENCE_RADIUS_M = 50
+MAX_GEOFENCE_RADIUS_M = 5000
+MAX_GPS_ACCURACY_M = 1000      # positions vaguer than this are refused
+MAX_ACCURACY_ALLOWANCE_M = 100  # benefit of the doubt given for GPS inaccuracy
 PASSWORD_HINT = "Temporary password must be at least 10 characters with upper case, lower case and a number."
 
 
@@ -208,11 +241,50 @@ def get_locations(org_id):
     return {item["LocationId"]: item for item in items}
 
 
+def location_geofence(item):
+    """(latitude, longitude, radius_m) if this location has a geofence, else None."""
+    if not item or item.get("Latitude") is None or item.get("Longitude") is None:
+        return None
+    return float(item["Latitude"]), float(item["Longitude"]), int(item.get("RadiusM", DEFAULT_GEOFENCE_RADIUS_M))
+
+
 def location_to_json(item):
+    fence = location_geofence(item)
     return {
         "location_id": item["LocationId"],
         "name": item.get("Name", ""),
         "is_active": item.get("IsActive", True),
+        "geofence": {"latitude": fence[0], "longitude": fence[1], "radius_m": fence[2]} if fence else None,
+    }
+
+
+def finite_number(value, label):
+    if isinstance(value, bool):
+        raise ApiError(400, f"{label} must be a number.")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ApiError(400, f"{label} must be a number.")
+    if not math.isfinite(number):
+        raise ApiError(400, f"{label} must be a number.")
+    return number
+
+
+def parse_geofence(value):
+    if not isinstance(value, dict):
+        raise ApiError(400, "geofence must be an object with latitude, longitude and radius_m (or null to turn it off).")
+    lat = finite_number(value.get("latitude"), "Latitude")
+    lng = finite_number(value.get("longitude"), "Longitude")
+    if not -90 <= lat <= 90 or not -180 <= lng <= 180:
+        raise ApiError(400, "Latitude must be between -90 and 90, and longitude between -180 and 180.")
+    radius = value.get("radius_m", DEFAULT_GEOFENCE_RADIUS_M)
+    radius = finite_number(radius, "Radius")
+    if radius != int(radius) or not MIN_GEOFENCE_RADIUS_M <= radius <= MAX_GEOFENCE_RADIUS_M:
+        raise ApiError(400, f"Radius must be a whole number of metres between {MIN_GEOFENCE_RADIUS_M} and {MAX_GEOFENCE_RADIUS_M}.")
+    return {
+        "Latitude": Decimal(str(round(lat, 6))),
+        "Longitude": Decimal(str(round(lng, 6))),
+        "RadiusM": int(radius),
     }
 
 
@@ -289,26 +361,39 @@ def update_location(caller, body, query):
     if location_id not in locations:
         raise ApiError(404, "Location not found.")
 
-    updates = {}
+    updates, removes = {}, []
     if body.get("name") is not None:
         updates["Name"] = clean_location_name(body.get("name"), locations, exclude_id=location_id)
     if body.get("is_active") is not None:
         if not isinstance(body["is_active"], bool):
             raise ApiError(400, "is_active must be true or false.")
         updates["IsActive"] = body["is_active"]
-    if not updates:
+    if "geofence" in body:
+        if body["geofence"] is None:
+            removes = ["Latitude", "Longitude", "RadiusM"]   # turn the geofence off
+        else:
+            updates.update(parse_geofence(body["geofence"]))
+    if not updates and not removes:
         raise ApiError(400, "Nothing to change.")
 
     updates.update({"UpdatedAt": now_iso(), "UpdatedBy": caller.staff_id})
     names = {f"#f{i}": k for i, k in enumerate(updates)}
     values = {f":v{i}": v for i, v in enumerate(updates.values())}
+    expression = "SET " + ", ".join(f"#f{i} = :v{i}" for i in range(len(updates)))
+    if removes:
+        names.update({f"#r{j}": k for j, k in enumerate(removes)})
+        expression += " REMOVE " + ", ".join(f"#r{j}" for j in range(len(removes)))
     table.update_item(
         Key=location_key(caller.org_id, location_id),
-        UpdateExpression="SET " + ", ".join(f"#f{i} = :v{i}" for i in range(len(updates))),
+        UpdateExpression=expression,
         ExpressionAttributeNames=names,
         ExpressionAttributeValues=values,
     )
-    return response(200, {"message": "Location updated."})
+    if "geofence" in body:
+        message = "Geofence turned off." if removes else f"Geofence saved: within {updates['RadiusM']} m of the chosen point."
+    else:
+        message = "Location updated."
+    return response(200, {"message": message})
 
 
 # ---------------------------------------------------------------- me / staff
@@ -991,6 +1076,9 @@ def timesheet_fields(item):
         "timesheet_approved_by": item.get("TimesheetApprovedBy"),
         "adjusted_by": item.get("AdjustedBy"),
         "adjust_note": item.get("AdjustNote", ""),
+        "clock_in_distance_m": item.get("ClockInDistanceM"),
+        "clock_in_accuracy_m": item.get("ClockInAccuracyM"),
+        "clock_out_distance_m": item.get("ClockOutDistanceM"),
     }
 
 
@@ -1041,6 +1129,65 @@ def release_active_shift(item):
             raise
 
 
+def distance_m(lat1, lng1, lat2, lng2):
+    """Great-circle distance in metres (haversine)."""
+    r = 6371000
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lng2 - lng1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+def describe_distance(metres):
+    return f"{round(metres)} m" if metres < 1000 else f"{metres / 1000:.1f} km"
+
+
+def check_position(item, body, enforce):
+    """At a geofenced location, check where the person is.
+
+    Only the distance from the site and the GPS accuracy are stored - never
+    the person's actual coordinates. Returns the fields to save (possibly none).
+    enforce=True (clock-in) refuses positions outside the fence; clock-out
+    just records the distance."""
+    if not item.get("LocationId"):
+        return {}
+    loc = table.get_item(Key=location_key(item["OrgId"], item["LocationId"])).get("Item")
+    fence = location_geofence(loc)
+    if not fence:
+        return {}
+    site_lat, site_lng, radius = fence
+
+    position = body.get("position")
+    if not isinstance(position, dict):
+        if enforce:
+            raise ApiError(400, f"{loc.get('Name')} checks your location when you clock in. "
+                                "Allow location access in your browser and try again.")
+        return {}
+    lat = finite_number(position.get("latitude"), "Latitude")
+    lng = finite_number(position.get("longitude"), "Longitude")
+    accuracy = finite_number(position.get("accuracy", 0), "Accuracy")
+    if not -90 <= lat <= 90 or not -180 <= lng <= 180 or accuracy < 0:
+        raise ApiError(400, "Your location couldn't be read. Please try again.")
+
+    if enforce and accuracy > MAX_GPS_ACCURACY_M:
+        raise ApiError(400, f"Your phone's location is too imprecise right now (about ±{describe_distance(accuracy)}). "
+                            "Turn on precise location, or move nearer a window or outside, and try again.")
+    distance = distance_m(lat, lng, site_lat, site_lng)
+    # Give the benefit of the doubt for normal GPS wobble, up to a limit.
+    if enforce and distance - min(accuracy, MAX_ACCURACY_ALLOWANCE_M) > radius:
+        raise ApiError(403, f"You're about {describe_distance(distance)} from {loc.get('Name')}. "
+                            f"You need to be within {radius} m to clock in.")
+    return {"DistanceM": Decimal(round(distance)), "AccuracyM": Decimal(round(accuracy))}
+
+
+def recorded_position(item, body):
+    """Clock-out only records the distance; a bad GPS reading never blocks it."""
+    try:
+        return check_position(item, body, enforce=False)
+    except ApiError:
+        return {}
+
+
 def clock_shift(caller, body, query):
     action = str(body.get("action") or "").strip().upper()
     if action not in ("IN", "OUT", "BREAK_START", "BREAK_END"):
@@ -1062,6 +1209,7 @@ def clock_shift(caller, body, query):
             raise ApiError(400, "You can only clock in on the day of the shift.")
         if item.get("ClockInAt"):
             raise ApiError(409, "You've already clocked in to this shift.")
+        where = check_position(item, body, enforce=True)
 
         # 1) Claim the "clocked in" marker on the profile (only one at a time)
         ref = active_shift_ref(item)
@@ -1079,7 +1227,8 @@ def clock_shift(caller, body, query):
         # 2) Record the clock-in; if that fails, give the marker back
         try:
             guarded_update(
-                item, {"ClockInAt": iso(now), "TimesheetStatus": "IN_PROGRESS", "BreakMinutes": 0},
+                item, {"ClockInAt": iso(now), "TimesheetStatus": "IN_PROGRESS", "BreakMinutes": 0,
+                       **{f"ClockIn{k}": v for k, v in where.items()}},
                 condition="#s = :approved AND attribute_not_exists(ClockInAt)",
                 cond_names={"#s": "Status"}, cond_values=approved,
                 conflict_message="This shift changed or was already clocked in. Refresh and try again.",
@@ -1121,7 +1270,8 @@ def clock_shift(caller, body, query):
     worked = compute_worked_hours(clock_in, now, breaks)
     guarded_update(
         item,
-        {"ClockOutAt": iso(now), "BreakMinutes": breaks, "WorkedHours": worked, "TimesheetStatus": "SUBMITTED"},
+        {"ClockOutAt": iso(now), "BreakMinutes": breaks, "WorkedHours": worked, "TimesheetStatus": "SUBMITTED",
+         **{f"ClockOut{k}": v for k, v in recorded_position(item, body).items()}},
         condition=still_open, remove_fields=("OnBreakSince",),
     )
     release_active_shift(item)

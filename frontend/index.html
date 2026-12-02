@@ -63,21 +63,43 @@
             <div id="locationsCard" class="card hidden">
                 <h2>Locations</h2>
                 <div class="inline-form">
-                    <input type="text" id="newLocationName" placeholder="New location name (e.g. Victoria Island)">
+                    <input type="text" id="newLocationName" placeholder="New location name (e.g. Ikeja Branch)">
                     <button onclick="addLocation()">Add location</button>
                 </div>
                 <div id="locationsStatus" class="status"></div>
+
+                <!-- geofence panel -->
+                <div id="geofencePanel" class="adjust-panel hidden">
+                    <h3 id="geofenceTitle">Geofence</h3>
+                    <p class="hint">Staff can only clock in within this distance of the point. Stand at the site and use
+                        your current location, or copy the coordinates from Google Maps (right-click the spot).</p>
+                    <div class="filter-row">
+                        <label>Latitude <input type="number" id="geoLat" step="0.000001" placeholder="e.g. 6.601800"></label>
+                        <label>Longitude <input type="number" id="geoLng" step="0.000001" placeholder="e.g. 3.351500"></label>
+                        <label>Radius (metres) <input type="number" id="geoRadius" min="50" max="5000" step="10" value="200"></label>
+                    </div>
+                    <div class="filter-row">
+                        <button class="btn-inline btn-secondary" onclick="useMyLocationForGeofence()">Use my current location</button>
+                        <a id="geoMapLink" class="map-link hidden" target="_blank" rel="noopener noreferrer">Check on map ↗</a>
+                    </div>
+                    <div class="filter-row">
+                        <button class="btn-inline" onclick="saveGeofence()">Save geofence</button>
+                        <button id="geoOffBtn" class="btn-inline btn-danger hidden" onclick="turnOffGeofence()">Turn off</button>
+                        <button class="btn-inline btn-secondary" onclick="closeGeofence()">Cancel</button>
+                    </div>
+                </div>
                 <div class="table-wrapper">
                     <table>
                         <thead>
                             <tr>
                                 <th>Name</th>
                                 <th>Status</th>
+                                <th>Geofence</th>
                                 <th>Actions</th>
                             </tr>
                         </thead>
                         <tbody id="locationsTableBody">
-                            <tr><td colspan="3" class="empty-msg">Loading...</td></tr>
+                            <tr><td colspan="4" class="empty-msg">Loading...</td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -88,7 +110,7 @@
                 <h2 id="staffFormTitle">Add New Staff Member</h2>
                 <input type="text" id="staffId" placeholder="Staff ID (e.g. 003)">
                 <input type="text" id="staffName" placeholder="Full Name">
-                <input type="text" id="staffJobTitle" placeholder="Job title (e.g. Cloud Engineer)">
+                <input type="text" id="staffJobTitle" placeholder="Job title (e.g. Nurse)">
                 <div id="staffCreateOnly">
                     <input type="email" id="staffEmail" placeholder="Email (for shift notifications)">
                     <input type="password" id="staffPassword" placeholder="Temporary password (min 10 chars, A-z + number)">

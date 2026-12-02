@@ -278,7 +278,7 @@ function toggleLocation(loc) {
 async function loadLocations() {
     try {
         const { locations = [] } = await api('/locations');
-        if (locations.length === 0) return setEmptyMessage('locationsTableBody', 3, 'No locations yet.');
+        if (locations.length === 0) return setEmptyMessage('locationsTableBody', 4, 'No locations yet.');
         el('locationsTableBody').replaceChildren(...locations.map(loc => {
             const badge = document.createElement('span');
             badge.className = `badge ${loc.is_active ? 'badge-approved' : 'badge-cancelled'}`;
@@ -287,12 +287,14 @@ async function loadLocations() {
             actions.className = 'actions';
             actions.append(
                 actionButton('Rename', '#555', () => renameLocation(loc)),
+                actionButton(loc.geofence ? 'Edit geofence' : 'Set geofence', '#555', () => openGeofence(loc)),
                 actionButton(loc.is_active ? 'Deactivate' : 'Activate', loc.is_active ? '#ef4444' : '#22c55e', () => toggleLocation(loc)),
             );
-            return makeRow([loc.name, badge, actions]);
+            const fence = loc.geofence ? `Within ${loc.geofence.radius_m} m` : 'Off';
+            return makeRow([loc.name, badge, fence, actions]);
         }));
     } catch (err) {
-        if (err.message !== 'Not signed in') setEmptyMessage('locationsTableBody', 3, err.message, true);
+        if (err.message !== 'Not signed in') setEmptyMessage('locationsTableBody', 4, err.message, true);
     }
 }
 
@@ -693,10 +695,13 @@ function renderClockCard() {
         actions.className = 'actions';
 
         switch (s.timesheet_status) {
-            case 'NOT_STARTED':
-                state.textContent = 'Not clocked in yet';
+            case 'NOT_STARTED': {
+                const site = currentUser.locations.find(l => l.location_id === s.location_id);
+                state.textContent = 'Not clocked in yet' +
+                    (site && site.geofence ? ` · You need to be within ${site.geofence.radius_m} m of the site` : '');
                 actions.append(actionButton('Clock in', '#22c55e', () => clockAction(s, 'IN')));
                 break;
+            }
             case 'IN_PROGRESS':
                 if (s.on_break_since) {
                     state.textContent = `Clocked in at ${timeOf(s.clock_in)} · On break since ${timeOf(s.on_break_since)}`;
@@ -719,10 +724,19 @@ function renderClockCard() {
 
 async function clockAction(s, action) {
     try {
-        const result = await api('/shifts/clock', {
-            method: 'POST',
-            body: JSON.stringify({ date: s.date, shift_id: s.shift_id, action }),
-        });
+        const payload = { date: s.date, shift_id: s.shift_id, action };
+        // At a geofenced site, clock-in (and clock-out, for the record) includes where you are
+        const site = currentUser.locations.find(l => l.location_id === s.location_id);
+        if (site && site.geofence && (action === 'IN' || action === 'OUT')) {
+            setStatus('clockStatus', 'Checking your location...', 'loading');
+            try {
+                payload.position = await getPosition();
+            } catch (geoErr) {
+                if (action === 'IN') return setStatus('clockStatus', geoErr.message, 'error');
+                // clock-out still goes ahead without a position
+            }
+        }
+        const result = await api('/shifts/clock', { method: 'POST', body: JSON.stringify(payload) });
         setStatus('clockStatus', action === 'IN' ? `Clocked in at ${timeOf(result.clock_in)}.` : result.message, 'success');
         loadDashboardData();
     } catch (err) {
@@ -806,7 +820,8 @@ function renderTimesheets() {
         }
         const out = r.clock_out ? timeOf(r.clock_out) : (r.on_break_since ? 'on break' : '');
         return makeRow([`${r.full_name} (${r.staff_id})`, r.date, r.location_name || '-', friendlyShiftType(r.shift_type),
-                        hoursText(r.hours), timeOf(r.clock_in), out,
+                        hoursText(r.hours), timeWithDistance(timeOf(r.clock_in), r.clock_in_distance_m),
+                        timeWithDistance(out, r.clock_out_distance_m),
                         r.clock_in ? `${r.break_minutes}m` : '', hoursText(r.worked_hours), diffCell(r.hours, r.worked_hours),
                         status, actions]);
     }));
@@ -895,13 +910,16 @@ function localDateTime(iso) {
 function exportTimesheetsCsv() {
     if (timesheetRows.length === 0) return setStatus('timesheetStatus', 'Nothing to export for this period.', 'error');
     const header = ['Staff ID', 'Name', 'Job title', 'Date', 'Location', 'Shift', 'Scheduled hours', 'Clock in', 'Clock out',
-                    'Break minutes', 'Worked hours', 'Difference', 'Timesheet status', 'Approved by', 'Corrected by', 'Correction note'];
+                    'Break minutes', 'Worked hours', 'Difference', 'Timesheet status', 'Approved by', 'Corrected by', 'Correction note',
+                    'Clock-in distance from site (m)', 'Clock-out distance from site (m)'];
     const lines = timesheetRows.map(r => [
         r.staff_id, r.full_name, r.job_title, r.date, r.location_name, friendlyShiftType(r.shift_type), r.hours,
         localDateTime(r.clock_in), localDateTime(r.clock_out), r.clock_in ? Number(r.break_minutes) : '',
         r.worked_hours === null || r.worked_hours === undefined ? '' : Number(r.worked_hours),
         r.worked_hours === null || r.worked_hours === undefined ? '' : Math.round((r.worked_hours - r.hours) * 100) / 100,
         r.timesheet_status, r.timesheet_approved_by || '', r.adjusted_by || '', r.adjust_note || '',
+        r.clock_in_distance_m === null || r.clock_in_distance_m === undefined ? '' : Number(r.clock_in_distance_m),
+        r.clock_out_distance_m === null || r.clock_out_distance_m === undefined ? '' : Number(r.clock_out_distance_m),
     ]);
     const csv = [header, ...lines].map(row => row.map(csvCell).join(',')).join('\r\n');
     const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' }); // BOM so Excel reads UTF-8
@@ -914,3 +932,91 @@ function exportTimesheetsCsv() {
     URL.revokeObjectURL(link.href);
     setStatus('timesheetStatus', `Exported ${timesheetRows.length} rows.`, 'success');
 }
+
+// ------------------------------------------------------------------ geofencing
+// Browser location. Only the distance from the site is stored, never these coordinates.
+function getPosition() {
+    return new Promise((resolve, reject) => {
+        if (!navigator.geolocation) {
+            return reject(new Error("This browser can't share your location, so you can't clock in at this site. Try a different browser or ask your manager."));
+        }
+        navigator.geolocation.getCurrentPosition(
+            p => resolve({ latitude: p.coords.latitude, longitude: p.coords.longitude, accuracy: p.coords.accuracy }),
+            err => reject(new Error({
+                1: 'Location access is blocked. Allow location for this site in your browser settings, then try again.',
+                2: "Your location couldn't be found. Check that location services are on, then try again.",
+                3: 'Getting your location took too long. Move nearer a window or outside, and try again.',
+            }[err.code] || "Your location couldn't be read. Please try again.")),
+            { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 },
+        );
+    });
+}
+
+function timeWithDistance(text, distance) {
+    if (!text || distance === null || distance === undefined) return text;
+    const wrap = document.createElement('div');
+    const note = document.createElement('div');
+    note.className = 'geo-note';
+    note.textContent = `${Math.round(distance)} m from site`;
+    wrap.append(text, note);
+    return wrap;
+}
+
+let geofenceLocation = null;
+
+function updateMapLink() {
+    const lat = el('geoLat').value, lng = el('geoLng').value;
+    const link = el('geoMapLink');
+    link.classList.toggle('hidden', !(lat && lng));
+    if (lat && lng) link.href = `https://www.google.com/maps?q=${encodeURIComponent(lat)},${encodeURIComponent(lng)}`;
+}
+
+function openGeofence(loc) {
+    geofenceLocation = loc;
+    el('geofenceTitle').textContent = `Geofence: ${loc.name}`;
+    el('geoLat').value = loc.geofence ? loc.geofence.latitude : '';
+    el('geoLng').value = loc.geofence ? loc.geofence.longitude : '';
+    el('geoRadius').value = loc.geofence ? loc.geofence.radius_m : 200;
+    el('geoOffBtn').classList.toggle('hidden', !loc.geofence);
+    updateMapLink();
+    el('geofencePanel').classList.remove('hidden');
+    el('geofencePanel').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+function closeGeofence() {
+    geofenceLocation = null;
+    el('geofencePanel').classList.add('hidden');
+}
+
+async function useMyLocationForGeofence() {
+    setStatus('locationsStatus', 'Getting your location...', 'loading');
+    try {
+        const p = await getPosition();
+        el('geoLat').value = p.latitude.toFixed(6);
+        el('geoLng').value = p.longitude.toFixed(6);
+        updateMapLink();
+        setStatus('locationsStatus', `Location found (accurate to about ${Math.round(p.accuracy)} m). Check it on the map, then save.`, 'success');
+    } catch (err) {
+        setStatus('locationsStatus', err.message, 'error');
+    }
+}
+
+async function saveGeofence() {
+    const latitude = parseFloat(el('geoLat').value), longitude = parseFloat(el('geoLng').value);
+    const radius_m = parseInt(el('geoRadius').value, 10);
+    if (Number.isNaN(latitude) || Number.isNaN(longitude)) {
+        return setStatus('locationsStatus', 'Enter a latitude and longitude, or use your current location.', 'error');
+    }
+    await updateLocation(geofenceLocation, { geofence: { latitude, longitude, radius_m } });
+    if (el('locationsStatus').classList.contains('success')) closeGeofence();
+}
+
+async function turnOffGeofence() {
+    if (!confirm(`Turn off the geofence for ${geofenceLocation.name}? Staff will be able to clock in from anywhere.`)) return;
+    await updateLocation(geofenceLocation, { geofence: null });
+    if (el('locationsStatus').classList.contains('success')) closeGeofence();
+}
+
+document.addEventListener('input', e => {
+    if (e.target && (e.target.id === 'geoLat' || e.target.id === 'geoLng')) updateMapLink();
+});

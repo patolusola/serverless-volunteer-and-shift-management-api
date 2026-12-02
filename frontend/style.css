@@ -137,3 +137,9 @@ select:disabled, input:disabled { opacity: 0.6; }
 #tsTotalsWrap h3 { color: #FFD700; font-size: 16px; margin: 18px 0 8px; }
 #timesheetsTableBody td:nth-child(11) { white-space: normal; min-width: 140px; max-width: 220px; }
 #timesheetsTableBody td:first-child { white-space: normal; }
+
+/* geofencing */
+.map-link { color: #FFD700; font-size: 14px; align-self: center; }
+.btn-danger { background-color: #ef4444; color: #fff; }
+.btn-danger:hover { background-color: #dc2626; }
+.geo-note { color: #aaa; font-size: 12px; margin-top: 2px; }
