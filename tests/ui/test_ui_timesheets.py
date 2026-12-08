@@ -47,19 +47,23 @@ with sync_playwright() as p:
         pg.add_init_script(f"sessionStorage.setItem('id_token', '{user}')")
         pg.goto("https://app.test/"); pg.wait_for_selector("#welcomeTitle:has-text('Welcome')")
         return pg
-    def ok(pg, sel): pg.wait_for_selector(f"{sel}.success", timeout=5000); return pg.inner_text(sel)
+    def ok(pg, sel, text=None):
+        # Wait for a success message - and, if given, for that specific message,
+        # so an earlier green message isn't mistaken for this one.
+        pg.wait_for_selector(f"{sel}.success" + (f":has-text('{text}')" if text else ""), timeout=10000)
+        return pg.inner_text(sel)
     def state(pg): return pg.inner_text("#clockList").replace("\n", " | ")
 
     ada = page_for("S001")
     ada.wait_for_selector("#clockList button:has-text('Clock in')")
     expect("Not clocked in yet" in state(ada), "staff see today's shift with a Clock in button")
-    ada.click("#clockList button:has-text('Clock in')"); expect(ok(ada, "#clockStatus").startswith("Clocked in at"), "clock in")
+    ada.click("#clockList button:has-text('Clock in')"); expect(ok(ada, "#clockStatus", "Clocked in at").startswith("Clocked in at"), "clock in")
     ada.wait_for_selector("#clockList button:has-text('Start break')"); expect("Clocked in at" in state(ada), "shows clocked-in time")
-    ada.click("#clockList button:has-text('Start break')"); ok(ada, "#clockStatus")
+    ada.click("#clockList button:has-text('Start break')"); ok(ada, "#clockStatus", "Break started")
     ada.wait_for_selector("#clockList button:has-text('End break')"); expect("On break since" in state(ada), "break started")
-    ada.click("#clockList button:has-text('End break')"); ok(ada, "#clockStatus")
+    ada.click("#clockList button:has-text('End break')"); ok(ada, "#clockStatus", "Break ended")
     ada.wait_for_selector("#clockList button:has-text('Start break')")
-    ada.click("#clockList button:has-text('Clock out')"); expect("Clocked out" in ok(ada, "#clockStatus"), "clock out")
+    ada.click("#clockList button:has-text('Clock out')"); expect("Clocked out" in ok(ada, "#clockStatus", "Clocked out"), "clock out")
     ada.wait_for_selector("#clockList:has-text('awaiting approval')"); expect("awaiting approval" in state(ada), "finished shift awaits approval")
     expect(all("Ada Obi" in r.inner_text() for r in ada.query_selector_all("#timesheetsTableBody tr")), "staff only see their own timesheet")
     expect(ada.query_selector("#timesheetsTableBody button") is None and ada.is_hidden("#tsTotalsWrap"), "staff can't approve or correct timesheets")

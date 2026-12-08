@@ -37,7 +37,11 @@ with sync_playwright() as p:
         pg.add_init_script(f"sessionStorage.setItem('id_token', '{user}')")
         pg.goto("https://app.test/"); pg.wait_for_selector("#welcomeTitle:has-text('Welcome')")
         return pg
-    def ok(pg, sel): pg.wait_for_selector(f"{sel}.success", timeout=5000); return pg.inner_text(sel)
+    def ok(pg, sel, text=None):
+        # Wait for a success message - and, if given, for that specific message,
+        # so an earlier green message isn't mistaken for this one.
+        pg.wait_for_selector(f"{sel}.success" + (f":has-text('{text}')" if text else ""), timeout=10000)
+        return pg.inner_text(sel)
 
     # ---- ADMIN: create two locations, a manager and staff through the UI
     adm = page_for("ADMIN")

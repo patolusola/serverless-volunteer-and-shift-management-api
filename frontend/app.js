@@ -499,6 +499,7 @@ async function reviewShift(s, decision) {
         reason = prompt(`Reason for rejecting ${s.full_name}'s ${friendlyShiftType(s.shift_type).toLowerCase()} shift on ${s.date} (they will see this):`);
         if (reason === null) return; // pressed Cancel
     }
+    setStatus('pendingStatus', decision === 'APPROVE' ? 'Approving...' : 'Rejecting...', 'loading');
     try {
         const result = await api('/shifts/review', {
             method: 'POST',
@@ -725,6 +726,8 @@ function renderClockCard() {
 }
 
 async function clockAction(s, action) {
+    // Show feedback straight away (and replace any earlier message)
+    setStatus('clockStatus', { IN: 'Clocking in...', OUT: 'Clocking out...', BREAK_START: 'Starting break...', BREAK_END: 'Ending break...' }[action], 'loading');
     try {
         const payload = { date: s.date, shift_id: s.shift_id, action };
         // At a geofenced site, clock-in (and clock-out, for the record) includes where you are
@@ -913,6 +916,8 @@ function updatePendingTotal() {
 }
 
 async function approveTimesheet(r) {
+    setStatus('timesheetStatus', 'Approving...', 'loading');
+    setStatus('pendingStatus', 'Approving...', 'loading');
     try {
         const result = await api('/timesheets/approve', { method: 'POST', body: JSON.stringify(shiftRef(r)) });
         setStatus('timesheetStatus', result.message, 'success');
