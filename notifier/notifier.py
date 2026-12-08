@@ -53,7 +53,7 @@ def status_of(item):
 
 
 def describe_shift(item):
-    """e.g. 'Morning shift at Ikeja on Tue 1 Dec 2026 (8 hours)'"""
+    """e.g. 'Morning shift at Ikeja on Tue 1 Dec 2026, 07:00–15:00 (8 hours)'"""
     try:
         day = date_cls.fromisoformat(item.get("Date", "")).strftime("%a %-d %b %Y")
     except ValueError:
@@ -62,11 +62,12 @@ def describe_shift(item):
     hours_text = f"{int(hours)}" if hours == int(hours) else f"{float(hours):g}"
     shift_name = SHIFT_NAMES.get(item.get("ShiftType"), item.get("ShiftType", ""))
     where = f" at {item['LocationName']}" if item.get("LocationName") else ""
-    return f"{shift_name} shift{where} on {day} ({hours_text} hours)"
+    times = f", {item['StartTime']}–{item['EndTime']}" if item.get("StartTime") and item.get("EndTime") else ""
+    return f"{shift_name} shift{where} on {day}{times} ({hours_text} hours)"
 
 
 def details_changed(old, new):
-    return any(old.get(f) != new.get(f) for f in ("Date", "ShiftType", "Hours"))
+    return any(old.get(f) != new.get(f) for f in ("Date", "StartTime", "EndTime", "Hours", "LocationId"))
 
 
 # ---------------------------------------------------------------- decisions

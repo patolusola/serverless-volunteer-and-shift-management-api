@@ -60,7 +60,7 @@ T.items[("ORG#demo", "STAFF#A003")]["IsActive"] = False   # deactivated admin ge
 b, sent = act(S, "POST", "/shifts/log", {"date": "2026-12-01", "shift_type": "MORNING_SHIFT", "hours": 8})
 sid = b["shift_id"]
 check("staff request -> all active admins", to_subj(sent), [("pat+admin2@gmail.com", "Shift request from Ada <b>Obi</b>"), ("pat@gmail.com", "Shift request from Ada <b>Obi</b>")])
-check("request text describes shift", "Morning shift on Tue 1 Dec 2026 (8 hours)" in sent[0]["text"], True)
+check("request text describes shift", "Morning shift on Tue 1 Dec 2026, 07:00–15:00 (8 hours)" in sent[0]["text"], True)
 check("user text escaped in HTML", ("&lt;b&gt;Obi" in sent[0]["html"], "<b>Obi" in sent[0]["html"]), (True, False))
 check("app link included", "https://d123.cloudfront.net/" in sent[0]["html"], True)
 
@@ -146,8 +146,10 @@ b, sent = act(MA, "POST", "/shifts/log", {"staff_id": "SA", "date": "2027-02-03"
 check("manager schedules staff -> staff emailed", to_subj(sent), [("pat+sa@gmail.com", "You've been scheduled for a shift")])
 print("\n--- timesheet events send no email ---")
 import datetime as _d
-today = _d.datetime.now(_d.timezone.utc).date().isoformat()
-b, _ = act(MA, "POST", "/shifts/log", {"staff_id": "SA", "date": today, "shift_type": "NIGHT_SHIFT", "hours": 8, "location_id": LA})
+from zoneinfo import ZoneInfo as _Z
+_start = _d.datetime.now(_Z("Europe/London")) - _d.timedelta(minutes=10)   # a shift that started 10 minutes ago
+today = _start.date().isoformat()
+b, _ = act(MA, "POST", "/shifts/log", {"staff_id": "SA", "date": today, "start_time": _start.strftime("%H:%M"), "hours": 8, "location_id": LA})
 ref = {"date": today, "shift_id": b["shift_id"]}
 for action in ["IN", "BREAK_START", "BREAK_END", "OUT"]:
     _, sent = act(SA, "POST", "/shifts/clock", {**ref, "action": action})

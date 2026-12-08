@@ -30,8 +30,9 @@ import os
 import re
 import uuid
 from datetime import date as date_cls
-from datetime import datetime, timezone
+from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import boto3
 from boto3.dynamodb.conditions import Key
@@ -47,6 +48,12 @@ USER_POOL_ID = os.environ.get("USER_POOL_ID", "")
 
 ROLES = {"ADMIN", "MANAGER", "STAFF"}
 SHIFT_TYPES = {"MORNING_SHIFT", "AFTERNOON_SHIFT", "NIGHT_SHIFT"}
+# Start times used when a shift is given only a type (older clients, and
+# shifts created before start/end times existed).
+DEFAULT_START_TIMES = {"MORNING_SHIFT": "07:00", "AFTERNOON_SHIFT": "15:00", "NIGHT_SHIFT": "23:00"}
+DEFAULT_TIMEZONE = "Europe/London"
+TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+CLOCK_IN_EARLY_MINUTES = 30   # how long before the start people can clock in
 SHIFT_STATUSES = {"PENDING", "APPROVED", "REJECTED", "CANCELLED"}
 ACTIVE_STATUSES = {"PENDING", "APPROVED"}
 # Shifts logged before the approval workflow existed count as approved.
@@ -233,6 +240,138 @@ def load_managed_person(caller, staff_id):
     return profile
 
 
+# ---------------------------------------------------------------- times & timezones
+#
+# Shift times are entered in the location's local time ("07:00"-"15:00") and
+# also stored as exact UTC instants (StartAt/EndAt), so overnight shifts and
+# clock changes (summer/winter time) are handled correctly.
+
+def clean_timezone(value):
+    name = str(value or "").strip()
+    try:
+        if not name or ".." in name or name.startswith("/"):
+            raise ValueError
+        ZoneInfo(name)
+    except (ValueError, ZoneInfoNotFoundError):
+        raise ApiError(400, "Unknown timezone. Use a name like Europe/London, Europe/Amsterdam, America/New_York or Australia/Sydney.")
+    return name
+
+
+def zone(name):
+    try:
+        return ZoneInfo(name or DEFAULT_TIMEZONE)
+    except (ValueError, ZoneInfoNotFoundError):
+        return ZoneInfo(DEFAULT_TIMEZONE)
+
+
+def location_timezone(loc):
+    return (loc or {}).get("Timezone") or DEFAULT_TIMEZONE
+
+
+def parse_clock_time(value, label):
+    text = str(value or "").strip()
+    if not TIME_RE.match(text):
+        raise ApiError(400, f"{label} must be a time like 07:00 or 19:30.")
+    return text
+
+
+def add_minutes(hhmm, minutes):
+    total = (int(hhmm[:2]) * 60 + int(hhmm[3:]) + int(minutes)) % (24 * 60)
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def classify_shift(start_time):
+    """Morning / Afternoon / Night label from the start time."""
+    hour = int(start_time[:2])
+    if 5 <= hour < 12:
+        return "MORNING_SHIFT"
+    if 12 <= hour < 17:
+        return "AFTERNOON_SHIFT"
+    return "NIGHT_SHIFT"
+
+
+def local_to_utc(day, hhmm, tz_name):
+    local = datetime.combine(date_cls.fromisoformat(day) if isinstance(day, str) else day,
+                             time(int(hhmm[:2]), int(hhmm[3:])), tzinfo=zone(tz_name))
+    return local.astimezone(timezone.utc)
+
+
+def shift_window(day, start_time, end_time, tz_name):
+    """Exact UTC start and end. If the end time is earlier than the start, the
+    shift finishes the next day (e.g. 22:00-06:00)."""
+    start = local_to_utc(day, start_time, tz_name)
+    end_day = date_cls.fromisoformat(day) + timedelta(days=1 if end_time <= start_time else 0)
+    end = local_to_utc(end_day, end_time, tz_name)
+    return start, end
+
+
+def window_hours(start, end):
+    return Decimal(str(round((end - start).total_seconds() / 3600, 2)))
+
+
+def resolve_times(body, current=None):
+    """Work out a shift's start and end time from a request.
+
+    Accepts start_time + end_time (preferred), start_time + hours, or the
+    older shift_type + hours. `current` holds the shift's existing values
+    when editing, so unchanged fields keep their values."""
+    current = current or {}
+    if body.get("start_time") or body.get("end_time"):
+        start = parse_clock_time(body.get("start_time") or current.get("StartTime"), "Start time")
+        if body.get("end_time"):
+            end = parse_clock_time(body["end_time"], "End time")
+        elif body.get("hours") is not None:
+            end = add_minutes(start, round(float(parse_hours(body["hours"])) * 60))
+        elif current.get("EndTime"):
+            end = current["EndTime"]
+        else:
+            raise ApiError(400, "Please give an end time.")
+    else:
+        if body.get("shift_type"):
+            shift_type = parse_shift_type(body["shift_type"])
+            start = DEFAULT_START_TIMES[shift_type] if shift_type != current.get("ShiftType") else current.get("StartTime") or DEFAULT_START_TIMES[shift_type]
+        elif current:
+            start = current.get("StartTime") or DEFAULT_START_TIMES.get(current.get("ShiftType"), "07:00")
+        else:
+            raise ApiError(400, "Please give a start and end time.")
+        if body.get("hours") is not None:
+            hours = parse_hours(body["hours"])
+        elif current:
+            hours = Decimal(str(current.get("Hours", 8)))
+        else:
+            raise ApiError(400, "Please give an end time.")
+        end = add_minutes(start, round(float(hours) * 60))
+    if start == end:
+        raise ApiError(400, "The end time must be different from the start time (shifts can't be 24 hours).")
+    return start, end
+
+
+def item_window(item, locations=None):
+    """UTC start/end of a stored shift (works for shifts made before times existed)."""
+    if item.get("StartAt") and item.get("EndAt"):
+        return datetime.fromisoformat(item["StartAt"]), datetime.fromisoformat(item["EndAt"])
+    tz = item.get("Timezone") or location_timezone((locations or {}).get(item.get("LocationId")))
+    start_time = item.get("StartTime") or DEFAULT_START_TIMES.get(item.get("ShiftType"), "07:00")
+    if item.get("EndTime"):
+        return shift_window(item["Date"], start_time, item["EndTime"], tz)
+    start = local_to_utc(item["Date"], start_time, tz)
+    return start, start + timedelta(hours=float(item.get("Hours", 8)))
+
+
+def item_times(item, locations=None):
+    """(start "HH:MM", end "HH:MM", timezone) as shown to people."""
+    tz = item.get("Timezone") or location_timezone((locations or {}).get(item.get("LocationId")))
+    if item.get("StartTime") and item.get("EndTime"):
+        return item["StartTime"], item["EndTime"], tz
+    start, end = item_window(item, locations)
+    z = zone(tz)
+    return start.astimezone(z).strftime("%H:%M"), end.astimezone(z).strftime("%H:%M"), tz
+
+
+def local_hhmm(dt, tz_name):
+    return dt.astimezone(zone(tz_name)).strftime("%H:%M")
+
+
 # ---------------------------------------------------------------- locations
 def get_locations(org_id):
     items = query_all(
@@ -254,6 +393,7 @@ def location_to_json(item):
         "location_id": item["LocationId"],
         "name": item.get("Name", ""),
         "is_active": item.get("IsActive", True),
+        "timezone": location_timezone(item),
         "geofence": {"latitude": fence[0], "longitude": fence[1], "radius_m": fence[2]} if fence else None,
     }
 
@@ -335,6 +475,7 @@ def create_location(caller, body, query):
     require_admin(caller)
     locations = get_locations(caller.org_id)
     name = clean_location_name(body.get("name"), locations)
+    tz_name = clean_timezone(body["timezone"]) if body.get("timezone") else DEFAULT_TIMEZONE
     location_id = uuid.uuid4().hex[:12]
     table.put_item(
         Item={
@@ -343,6 +484,7 @@ def create_location(caller, body, query):
             "LocationId": location_id,
             "OrgId": caller.org_id,
             "Name": name,
+            "Timezone": tz_name,
             "IsActive": True,
             "CreatedAt": now_iso(),
             "CreatedBy": caller.staff_id,
@@ -368,6 +510,8 @@ def update_location(caller, body, query):
         if not isinstance(body["is_active"], bool):
             raise ApiError(400, "is_active must be true or false.")
         updates["IsActive"] = body["is_active"]
+    if body.get("timezone") is not None:
+        updates["Timezone"] = clean_timezone(body["timezone"])
     if "geofence" in body:
         if body["geofence"] is None:
             removes = ["Latitude", "Longitude", "RadiusM"]   # turn the geofence off
@@ -705,12 +849,33 @@ def shift_to_json(item, locations):
         "date": item.get("Date"),
         "shift_type": item.get("ShiftType"),
         "hours": item.get("Hours", 0),
+        **schedule_fields(item, locations),
         "status": effective_status(item),
         "created_by": item.get("CreatedBy"),
         "reviewed_by": item.get("ReviewedBy"),
         "reason": item.get("RejectionReason") or item.get("CancelReason") or "",
         **timesheet_fields(item),
     }
+
+
+def schedule_fields(item, locations):
+    start_time, end_time, tz = item_times(item, locations)
+    start_at, end_at = item_window(item, locations)
+    fields = {
+        "start_time": start_time,
+        "end_time": end_time,
+        "timezone": tz,
+        "start_at": iso(start_at),
+        "end_at": iso(end_at),
+        "late_minutes": None,
+        "left_early_minutes": None,
+    }
+    # Lateness against the schedule (whole minutes; 0 if on time)
+    if item.get("ClockInAt"):
+        fields["late_minutes"] = max(0, int((datetime.fromisoformat(item["ClockInAt"]) - start_at).total_seconds() // 60))
+    if item.get("ClockOutAt"):
+        fields["left_early_minutes"] = max(0, int((end_at - datetime.fromisoformat(item["ClockOutAt"])).total_seconds() // 60))
+    return fields
 
 
 def shift_authority(caller, item):
@@ -724,20 +889,28 @@ def shift_authority(caller, item):
     return None
 
 
-def find_active_duplicate(org_id, staff_id, shift_date, shift_type, exclude_shift_id=None):
-    """Same person, same day, same shift type, still pending/approved - at any location."""
+def find_overlapping_shift(org_id, staff_id, start, end, locations, exclude_shift_id=None):
+    """Another pending/approved shift for the same person whose times overlap
+    [start, end) - at any location. Shifts are at most 24 hours, so only the
+    day before and the day after need checking."""
+    day = start.date()
+    first, last = (day - timedelta(days=2)).isoformat(), (day + timedelta(days=2)).isoformat()
     items = query_all(
         KeyConditionExpression=Key("PK").eq(staff_shifts_pk(org_id, staff_id))
-        & Key("SK").begins_with(f"SHIFT#{shift_date}#"),
+        & Key("SK").between(f"SHIFT#{first}#", f"SHIFT#{last}#~"),
     )
     for item in items:
-        if (
-            item.get("ShiftType") == shift_type
-            and effective_status(item) in ACTIVE_STATUSES
-            and item.get("ShiftId") != exclude_shift_id
-        ):
+        if effective_status(item) not in ACTIVE_STATUSES or item.get("ShiftId") == exclude_shift_id:
+            continue
+        other_start, other_end = item_window(item, locations)
+        if other_start < end and start < other_end:
             return item
     return None
+
+
+def overlap_error(staff_id, other, locations):
+    start_time, end_time, _ = item_times(other, locations)
+    return ApiError(409, f"{staff_id} already has a shift on {other['Date']} ({start_time}–{end_time}) that overlaps these times.")
 
 
 def resolve_shift_location(caller, target_profile, requested_id, locations):
@@ -817,8 +990,7 @@ def log_shift(caller, body, query):
         staff_id = caller.staff_id
 
     shift_date = parse_date(body.get("date"))
-    shift_type = parse_shift_type(body.get("shift_type"))
-    hours = parse_hours(body.get("hours"))
+    start_time, end_time = resolve_times(body)
 
     profile = get_profile(caller.org_id, staff_id)
     if not profile or (staff_id != caller.staff_id and caller.is_manager and profile.get("Role") == "ADMIN"):
@@ -828,9 +1000,12 @@ def log_shift(caller, body, query):
 
     locations = get_locations(caller.org_id)
     location_id, location_name = resolve_shift_location(caller, profile, body.get("location_id"), locations)
+    tz_name = location_timezone(locations.get(location_id))
+    start_at, end_at = shift_window(shift_date, start_time, end_time, tz_name)
 
-    if find_active_duplicate(caller.org_id, staff_id, shift_date, shift_type):
-        raise ApiError(409, f"{staff_id} already has a {shift_type.replace('_', ' ').lower()} on {shift_date}.")
+    other = find_overlapping_shift(caller.org_id, staff_id, start_at, end_at, locations)
+    if other:
+        raise overlap_error(staff_id, other, locations)
 
     # Admins' shifts, and shifts a manager schedules for someone else, are
     # approved straight away. Everything else waits for review.
@@ -849,8 +1024,13 @@ def log_shift(caller, body, query):
         "FullName": profile.get("FullName", ""),
         "JobTitle": profile.get("JobTitle", ""),
         "Date": shift_date,
-        "ShiftType": shift_type,
-        "Hours": hours,
+        "StartTime": start_time,
+        "EndTime": end_time,
+        "Timezone": tz_name,
+        "StartAt": iso(start_at),
+        "EndAt": iso(end_at),
+        "ShiftType": classify_shift(start_time),
+        "Hours": window_hours(start_at, end_at),
         "Status": status,
         "CreatedAt": now,
         "CreatedBy": caller.staff_id,
@@ -910,8 +1090,8 @@ def update_shift(caller, body, query):
     check_can_change(authority, status, "edited", item)
 
     new_date = parse_date(body["new_date"]) if body.get("new_date") else item["Date"]
-    new_type = parse_shift_type(body["shift_type"]) if body.get("shift_type") else item["ShiftType"]
-    new_hours = parse_hours(body["hours"]) if body.get("hours") is not None else item["Hours"]
+    old_start, old_end, _ = item_times(item)
+    new_start, new_end = resolve_times(body, {**item, "StartTime": old_start, "EndTime": old_end})
 
     new_location_id = item.get("LocationId")
     new_location_name = item.get("LocationName", "")
@@ -922,16 +1102,24 @@ def update_shift(caller, body, query):
             caller, profile, body["location_id"], get_locations(caller.org_id)
         )
 
-    if (new_date, new_type, new_hours, new_location_id) == (
-        item["Date"], item["ShiftType"], item["Hours"], item.get("LocationId")
+    if (new_date, new_start, new_end, new_location_id) == (
+        item["Date"], old_start, old_end, item.get("LocationId")
     ):
         raise ApiError(400, "Nothing to change.")
-    if (new_date, new_type) != (item["Date"], item["ShiftType"]) and find_active_duplicate(
-        caller.org_id, item["StaffId"], new_date, new_type, exclude_shift_id=item["ShiftId"]
-    ):
-        raise ApiError(409, f"{item['StaffId']} already has a {new_type.replace('_', ' ').lower()} on {new_date}.")
 
-    changes = {"ShiftType": new_type, "Hours": new_hours, "UpdatedAt": now_iso(), "UpdatedBy": caller.staff_id}
+    locations = get_locations(caller.org_id)
+    tz_name = location_timezone(locations.get(new_location_id)) if new_location_id else (item.get("Timezone") or DEFAULT_TIMEZONE)
+    start_at, end_at = shift_window(new_date, new_start, new_end, tz_name)
+    other = find_overlapping_shift(caller.org_id, item["StaffId"], start_at, end_at, locations, exclude_shift_id=item["ShiftId"])
+    if other:
+        raise overlap_error(item["StaffId"], other, locations)
+
+    changes = {
+        "StartTime": new_start, "EndTime": new_end, "Timezone": tz_name,
+        "StartAt": iso(start_at), "EndAt": iso(end_at),
+        "ShiftType": classify_shift(new_start), "Hours": window_hours(start_at, end_at),
+        "UpdatedAt": now_iso(), "UpdatedBy": caller.staff_id,
+    }
     if new_location_id:
         changes.update({"LocationId": new_location_id, "LocationName": new_location_name})
 
@@ -1017,6 +1205,7 @@ def list_shifts(caller, body, query):
 
     locations = get_locations(caller.org_id)
     shifts = [shift_to_json(item, locations) for item in items]
+    shifts.sort(key=lambda x: x["start_at"], reverse=True)   # newest first, same-day shifts by start time
     if status_filter:
         shifts = [s for s in shifts if s["status"] == status_filter]
     return response(200, {"shifts": shifts})
@@ -1041,14 +1230,18 @@ def iso(dt):
     return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
-def parse_timestamp(value, field):
+def parse_timestamp(value, field, tz_name=None):
+    """A date and time. Without a UTC offset it's read as local time in
+    tz_name (the shift's location), e.g. "2027-03-01T07:00"."""
     text = str(value or "").strip()
     try:
         dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
         raise ApiError(400, f"{field} must be a valid date and time.")
     if dt.tzinfo is None:
-        raise ApiError(400, f"{field} must include a timezone.")
+        if not tz_name:
+            raise ApiError(400, f"{field} must include a timezone.")
+        dt = dt.replace(tzinfo=zone(tz_name))
     return dt.astimezone(timezone.utc)
 
 
@@ -1204,9 +1397,16 @@ def clock_shift(caller, body, query):
     approved = {":approved": item.get("Status")}
 
     if action == "IN":
-        shift_day = date_cls.fromisoformat(item["Date"])
-        if abs((shift_day - now.date()).days) > 1:
-            raise ApiError(400, "You can only clock in on the day of the shift.")
+        # Clock-in opens a little before the start and closes when the shift ends
+        start_at, end_at = item_window(item, get_locations(caller.org_id))
+        tz_name = item.get("Timezone") or DEFAULT_TIMEZONE
+        opens = start_at - timedelta(minutes=CLOCK_IN_EARLY_MINUTES)
+        if now < opens:
+            when = "today" if opens.astimezone(zone(tz_name)).date() == now.astimezone(zone(tz_name)).date() else opens.astimezone(zone(tz_name)).strftime("%a %-d %b")
+            raise ApiError(400, f"Too early: you can clock in from {local_hhmm(opens, tz_name)} {when} "
+                                f"({CLOCK_IN_EARLY_MINUTES} minutes before the shift starts).")
+        if now >= end_at:
+            raise ApiError(400, "This shift has already ended. Ask your manager to add your times.")
         if item.get("ClockInAt"):
             raise ApiError(409, "You've already clocked in to this shift.")
         where = check_position(item, body, enforce=True)
@@ -1308,7 +1508,7 @@ def list_timesheets(caller, body, query):
     ]
     locations = get_locations(caller.org_id)
     rows = [shift_to_json(i, locations) for i in items]
-    rows.sort(key=lambda r: (r["date"], r["full_name"].lower(), r["shift_type"]))
+    rows.sort(key=lambda r: (r["date"], r["full_name"].lower(), r["start_at"]))
     return response(200, {"timesheets": rows, "from": start, "to": end})
 
 
@@ -1328,9 +1528,10 @@ def adjust_timesheet(caller, body, query):
     note = parse_reason(body.get("note"))
     if len(note) < 3:
         raise ApiError(400, "Add a short note explaining the correction.")
-    clock_in = parse_timestamp(body.get("clock_in"), "Clock-in time")
+    tz_name = item_times(item, get_locations(caller.org_id))[2]   # times without an offset are local to the site
+    clock_in = parse_timestamp(body.get("clock_in"), "Clock-in time", tz_name)
     if body.get("clock_out"):
-        clock_out = parse_timestamp(body.get("clock_out"), "Clock-out time")
+        clock_out = parse_timestamp(body.get("clock_out"), "Clock-out time", tz_name)
     elif item.get("ClockOutAt"):
         clock_out = from_iso(item["ClockOutAt"])
     elif item.get("ClockInAt"):

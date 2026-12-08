@@ -193,6 +193,7 @@ function showDashboard(user) {
 // Location pickers: the shift form, the staff form checkboxes, and the shifts filter
 function fillLocationControls() {
     const locs = currentUser.locations;
+    if (!el('newLocationTz').options.length) el('newLocationTz').append(...tzOptions('Europe/London'));
 
     const shiftSelect = el('shiftLocation');
     const previous = shiftSelect.value;
@@ -213,6 +214,7 @@ function fillLocationControls() {
         textContent: isAdmin() ? 'No locations yet - add one in the Locations panel.' : 'You have no locations.',
     })]));
 
+    updateShiftLength();
     for (const id of ['shiftsLocationFilter', 'tsLocation']) {
         const filter = el(id);
         const chosen = filter.value;
@@ -241,7 +243,7 @@ async function addLocation() {
     const name = el('newLocationName').value.trim();
     if (!name) return setStatus('locationsStatus', 'Enter a location name.', 'error');
     try {
-        const result = await api('/locations', { method: 'POST', body: JSON.stringify({ name }) });
+        const result = await api('/locations', { method: 'POST', body: JSON.stringify({ name, timezone: el('newLocationTz').value }) });
         el('newLocationName').value = '';
         setStatus('locationsStatus', result.message, 'success');
         await refreshMe();
@@ -278,7 +280,7 @@ function toggleLocation(loc) {
 async function loadLocations() {
     try {
         const { locations = [] } = await api('/locations');
-        if (locations.length === 0) return setEmptyMessage('locationsTableBody', 4, 'No locations yet.');
+        if (locations.length === 0) return setEmptyMessage('locationsTableBody', 5, 'No locations yet.');
         el('locationsTableBody').replaceChildren(...locations.map(loc => {
             const badge = document.createElement('span');
             badge.className = `badge ${loc.is_active ? 'badge-approved' : 'badge-cancelled'}`;
@@ -291,10 +293,14 @@ async function loadLocations() {
                 actionButton(loc.is_active ? 'Deactivate' : 'Activate', loc.is_active ? '#ef4444' : '#22c55e', () => toggleLocation(loc)),
             );
             const fence = loc.geofence ? `Within ${loc.geofence.radius_m} m` : 'Off';
-            return makeRow([loc.name, badge, fence, actions]);
+            const tz = document.createElement('select');
+            tz.className = 'tz-select';
+            tz.append(...tzOptions(loc.timezone));
+            tz.addEventListener('change', () => updateLocation(loc, { timezone: tz.value }));
+            return makeRow([loc.name, badge, tz, fence, actions]);
         }));
     } catch (err) {
-        if (err.message !== 'Not signed in') setEmptyMessage('locationsTableBody', 4, err.message, true);
+        if (err.message !== 'Not signed in') setEmptyMessage('locationsTableBody', 5, err.message, true);
     }
 }
 
@@ -426,6 +432,67 @@ function friendlyShiftType(type) {
     return { MORNING_SHIFT: 'Morning', AFTERNOON_SHIFT: 'Afternoon', NIGHT_SHIFT: 'Night' }[type] || type;
 }
 
+// ---- times & timezones
+// The 13 timezones offered in the pickers (the API accepts any IANA name).
+const TIMEZONES = [
+    'Europe/London', 'Europe/Dublin', 'Europe/Amsterdam',
+    'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles',
+    'Australia/Sydney', 'Australia/Melbourne', 'Australia/Brisbane', 'Australia/Perth',
+    'Africa/Lagos', 'UTC',
+];
+const BROWSER_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+function tzOptions(selected) {
+    const names = TIMEZONES.includes(selected) || !selected ? TIMEZONES : [selected, ...TIMEZONES];
+    return names.map(tz => {
+        const o = new Option(tz.replace('_', ' '), tz);
+        o.selected = tz === selected;
+        return o;
+    });
+}
+
+function tzCity(tz) {
+    return (tz || '').split('/').pop().replace(/_/g, ' ');
+}
+
+// "07:00–15:00", or "22:00–06:00 (overnight)"
+function shiftTimes(s) {
+    return `${s.start_time}–${s.end_time}${s.end_time <= s.start_time ? ' (overnight)' : ''}`;
+}
+
+// A time in the shift's own timezone (not the viewer's)
+function timeOf(iso, tz) {
+    if (!iso) return '';
+    return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: tz || undefined });
+}
+
+// Date + time parts of an instant in a timezone, for <input type="datetime-local"> and CSV
+function partsIn(iso, tz) {
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+        timeZone: tz || undefined, year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    }).formatToParts(new Date(iso)).map(p => [p.type, p.value]));
+    return { date: `${parts.year}-${parts.month}-${parts.day}`, time: `${parts.hour}:${parts.minute}` };
+}
+
+function todayIn(tz) {
+    return partsIn(new Date().toISOString(), tz).date;
+}
+
+function selectedShiftTimezone() {
+    const loc = currentUser.locations.find(l => l.location_id === el('shiftLocation').value);
+    return editingShift ? editingShift.timezone : (loc ? loc.timezone : null);
+}
+
+function updateShiftLength() {
+    const a = el('shiftStart').value, b = el('shiftEnd').value;
+    if (!a || !b || a === b) return (el('shiftLength').textContent = '');
+    const mins = ((Number(b.slice(0, 2)) * 60 + Number(b.slice(3))) - (Number(a.slice(0, 2)) * 60 + Number(a.slice(3))) + 1440) % 1440;
+    el('shiftLength').textContent = `${Math.round(mins / 6) / 10}h${b <= a ? ', ends next day' : ''}`;
+    const tz = selectedShiftTimezone();
+    el('shiftTzHint').textContent = tz ? `Times are ${tzCity(tz)} time (${tz}).` : '';
+}
+
 function shiftRef(s) {
     return { staff_id: s.staff_id, date: s.date, shift_id: s.shift_id };
 }
@@ -439,8 +506,9 @@ function startEdit(s) {
         el('shiftLocation').value = s.location_id;
     }
     el('shiftDate').value = s.date;
-    el('shiftType').value = s.shift_type;
-    el('shiftHours').value = s.hours;
+    el('shiftStart').value = s.start_time;
+    el('shiftEnd').value = s.end_time;
+    updateShiftLength();
     el('saveShiftBtn').textContent = 'Save changes';
     el('cancelEditBtn').classList.remove('hidden');
     setStatus('shiftStatus', '', '');
@@ -452,20 +520,23 @@ function cancelEdit() {
     el('shiftFormTitle').textContent = 'Log Shift';
     el('shiftStaffId').disabled = false;
     el('shiftStaffId').value = '';
-    el('shiftHours').value = '';
     el('saveShiftBtn').textContent = 'Log shift';
     el('cancelEditBtn').classList.add('hidden');
 }
 
 async function saveShift() {
     const date = el('shiftDate').value;
-    const hours = Number(el('shiftHours').value);
-    const shiftType = el('shiftType').value;
+    const start_time = el('shiftStart').value;
+    const end_time = el('shiftEnd').value;
     const locationId = el('shiftLocation').value;
     const staffId = el('shiftStaffId').value.trim();
 
-    if (!date || !hours) {
-        setStatus('shiftStatus', 'Please enter a date and hours.', 'error');
+    if (!date || !start_time || !end_time) {
+        setStatus('shiftStatus', 'Please enter a date, start time and end time.', 'error');
+        return;
+    }
+    if (start_time === end_time) {
+        setStatus('shiftStatus', 'The end time must be different from the start time.', 'error');
         return;
     }
 
@@ -473,17 +544,16 @@ async function saveShift() {
     try {
         let result;
         if (editingShift) {
-            const payload = { ...shiftRef(editingShift), new_date: date, shift_type: shiftType, hours };
+            const payload = { ...shiftRef(editingShift), new_date: date, start_time, end_time };
             if (locationId) payload.location_id = locationId;
             result = await api('/shifts/update', { method: 'POST', body: JSON.stringify(payload) });
             cancelEdit();
         } else {
-            const payload = { date, shift_type: shiftType, hours };
+            const payload = { date, start_time, end_time };
             if (locationId) payload.location_id = locationId;
             if (isReviewer() && staffId) payload.staff_id = staffId;
             result = await api('/shifts/log', { method: 'POST', body: JSON.stringify(payload) });
             el('shiftStaffId').value = '';
-            el('shiftHours').value = '';
         }
         setStatus('shiftStatus', result.message, 'success');
         loadDashboardData();
@@ -496,7 +566,7 @@ async function saveShift() {
 async function reviewShift(s, decision) {
     let reason = '';
     if (decision === 'REJECT') {
-        reason = prompt(`Reason for rejecting ${s.full_name}'s ${friendlyShiftType(s.shift_type).toLowerCase()} shift on ${s.date} (they will see this):`);
+        reason = prompt(`Reason for rejecting ${s.full_name}'s shift on ${s.date}, ${shiftTimes(s)} (they will see this):`);
         if (reason === null) return; // pressed Cancel
     }
     setStatus('pendingStatus', decision === 'APPROVE' ? 'Approving...' : 'Rejecting...', 'loading');
@@ -517,7 +587,7 @@ async function cancelShift(s) {
     if (isReviewer() && s.staff_id !== currentUser.staff_id) {
         reason = prompt(`Cancel ${s.full_name}'s shift on ${s.date}? Optional reason (they will see this):`);
         if (reason === null) return;
-    } else if (!confirm(`Cancel your ${friendlyShiftType(s.shift_type).toLowerCase()} shift on ${s.date}?`)) {
+    } else if (!confirm(`Cancel your shift on ${s.date}, ${shiftTimes(s)}?`)) {
         return;
     }
     try {
@@ -585,7 +655,7 @@ function renderShifts() {
     const shifts = filter ? allShifts.filter(s => s.location_id === filter) : allShifts;
     if (shifts.length === 0) return setEmptyMessage('shiftsTableBody', 8, 'No shifts found.');
     el('shiftsTableBody').replaceChildren(...shifts.map(s =>
-        makeRow([s.staff_id, s.full_name, s.date, s.location_name || '-', friendlyShiftType(s.shift_type), s.hours,
+        makeRow([s.staff_id, s.full_name, s.date, s.location_name || '-', withSub(shiftTimes(s), friendlyShiftType(s.shift_type)), s.hours,
                  statusCell(s), shiftActions(s)])
     ));
 }
@@ -602,7 +672,7 @@ function renderPending() {
             actionButton('Approve', '#22c55e', () => reviewShift(s, 'APPROVE')),
             actionButton('Reject', '#ef4444', () => reviewShift(s, 'REJECT')),
         );
-        return makeRow([s.staff_id, s.full_name, s.date, s.location_name || '-', friendlyShiftType(s.shift_type), s.hours, actions]);
+        return makeRow([s.staff_id, s.full_name, s.date, s.location_name || '-', withSub(shiftTimes(s), friendlyShiftType(s.shift_type)), s.hours, actions]);
     }));
 }
 
@@ -658,29 +728,30 @@ function localDateString(d = new Date()) {
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-function shiftDayOffset(dateStr) {
-    const [y, m, d] = dateStr.split('-').map(Number);
-    const today = new Date();
-    return Math.round((new Date(y, m - 1, d) - new Date(today.getFullYear(), today.getMonth(), today.getDate())) / 86400000);
-}
 
-function timeOf(iso) {
-    return iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+
+const CLOCK_IN_EARLY_MINUTES = 30; // must match the API
+
+function dayLabel(s) {
+    const today = todayIn(s.timezone);
+    const d = new Date(`${today}T12:00:00Z`);
+    const shift = (n) => new Date(d.getTime() + n * 86400000).toISOString().slice(0, 10);
+    return { [today]: 'Today', [shift(1)]: 'Tomorrow', [shift(-1)]: 'Yesterday' }[s.date] || s.date;
 }
 
 function renderClockCard() {
-    // My approved shifts from yesterday to tomorrow (covers night shifts that cross midnight)
+    // My approved shifts that start within 12 hours, are in progress, or ended in the last 6 hours
+    const now = Date.now(), H = 3600000;
     const mine = allShifts
-        .filter(s => s.staff_id === currentUser.staff_id && s.status === 'APPROVED' && Math.abs(shiftDayOffset(s.date)) <= 1)
-        .filter(s => shiftDayOffset(s.date) === 0 || s.timesheet_status === 'IN_PROGRESS' ||
-                     (shiftDayOffset(s.date) === 1 && s.shift_type === 'NIGHT_SHIFT') ||
-                     (shiftDayOffset(s.date) === -1 && s.shift_type === 'NIGHT_SHIFT'))
-        .sort((a, b) => a.date.localeCompare(b.date));
+        .filter(s => s.staff_id === currentUser.staff_id && s.status === 'APPROVED')
+        .filter(s => s.timesheet_status === 'IN_PROGRESS' ||
+                     (Date.parse(s.start_at) - 12 * H <= now && now <= Date.parse(s.end_at) + 6 * H))
+        .sort((a, b) => a.start_at.localeCompare(b.start_at));
 
     if (mine.length === 0) {
         const p = document.createElement('p');
         p.className = 'hint';
-        p.textContent = 'No approved shifts today.';
+        p.textContent = 'No approved shifts in the next 12 hours.';
         return el('clockList').replaceChildren(p);
     }
 
@@ -690,33 +761,43 @@ function renderClockCard() {
         const info = document.createElement('div');
         const what = document.createElement('div');
         what.className = 'what';
-        const day = { '-1': 'Yesterday', '0': 'Today', '1': 'Tomorrow' }[shiftDayOffset(s.date)] || s.date;
-        what.textContent = `${friendlyShiftType(s.shift_type)} shift, ${day}${s.location_name ? ` at ${s.location_name}` : ''} (${s.hours}h scheduled)`;
+        const zoneNote = s.timezone && s.timezone !== BROWSER_TZ ? ` (${tzCity(s.timezone)} time)` : '';
+        what.textContent = `${dayLabel(s)} ${shiftTimes(s)}${zoneNote}${s.location_name ? ` at ${s.location_name}` : ''}`;
         const state = document.createElement('div');
         state.className = 'state';
         const actions = document.createElement('div');
         actions.className = 'actions';
+        const t = (iso) => timeOf(iso, s.timezone);
 
         switch (s.timesheet_status) {
             case 'NOT_STARTED': {
-                const site = currentUser.locations.find(l => l.location_id === s.location_id);
-                state.textContent = 'Not clocked in yet' +
-                    (site && site.geofence ? ` · You need to be within ${site.geofence.radius_m} m of the site` : '');
-                actions.append(actionButton('Clock in', '#22c55e', () => clockAction(s, 'IN')));
+                const opens = Date.parse(s.start_at) - CLOCK_IN_EARLY_MINUTES * 60000;
+                if (now < opens) {
+                    state.textContent = `Clock-in opens at ${t(new Date(opens).toISOString())}`;
+                } else if (now >= Date.parse(s.end_at)) {
+                    state.textContent = 'This shift has ended without a clock-in. Ask your manager to add your times.';
+                } else {
+                    const site = currentUser.locations.find(l => l.location_id === s.location_id);
+                    const late = now > Date.parse(s.start_at) ? ` · Started at ${s.start_time}` : '';
+                    state.textContent = 'Not clocked in yet' + late +
+                        (site && site.geofence ? ` · You need to be within ${site.geofence.radius_m} m of the site` : '');
+                    actions.append(actionButton('Clock in', '#22c55e', () => clockAction(s, 'IN')));
+                }
                 break;
             }
             case 'IN_PROGRESS':
                 if (s.on_break_since) {
-                    state.textContent = `Clocked in at ${timeOf(s.clock_in)} · On break since ${timeOf(s.on_break_since)}`;
+                    state.textContent = `Clocked in at ${t(s.clock_in)} · On break since ${t(s.on_break_since)}`;
                     actions.append(actionButton('End break', '#3b82f6', () => clockAction(s, 'BREAK_END')));
                 } else {
-                    state.textContent = `Clocked in at ${timeOf(s.clock_in)}` + (Number(s.break_minutes) ? ` · Breaks so far: ${s.break_minutes} min` : '');
+                    state.textContent = `Clocked in at ${t(s.clock_in)}` + (s.late_minutes ? ` (${s.late_minutes} min late)` : '') +
+                        (Number(s.break_minutes) ? ` · Breaks so far: ${s.break_minutes} min` : '');
                     actions.append(actionButton('Start break', '#555', () => clockAction(s, 'BREAK_START')));
                 }
                 actions.append(actionButton('Clock out', '#ef4444', () => clockAction(s, 'OUT')));
                 break;
             default:
-                state.textContent = `Done: ${timeOf(s.clock_in)}–${timeOf(s.clock_out)}, worked ${s.worked_hours}h` +
+                state.textContent = `Done: ${t(s.clock_in)}–${t(s.clock_out)}, worked ${s.worked_hours}h` +
                     (s.timesheet_status === 'APPROVED' ? ' (approved)' : ' (awaiting approval)');
         }
         info.append(what, state);
@@ -724,6 +805,9 @@ function renderClockCard() {
         return item;
     }));
 }
+
+// Keep the clock card current (e.g. the Clock in button appears when clock-in opens)
+setInterval(() => { if (currentUser && allShifts.length) renderClockCard(); }, 60000);
 
 async function clockAction(s, action) {
     // Show feedback straight away (and replace any earlier message)
@@ -742,7 +826,7 @@ async function clockAction(s, action) {
             }
         }
         const result = await api('/shifts/clock', { method: 'POST', body: JSON.stringify(payload) });
-        setStatus('clockStatus', action === 'IN' ? `Clocked in at ${timeOf(result.clock_in)}.` : result.message, 'success');
+        setStatus('clockStatus', action === 'IN' ? `Clocked in at ${timeOf(result.clock_in, s.timezone)}.` : result.message, 'success');
         loadDashboardData();
     } catch (err) {
         setStatus('clockStatus', err.message, 'error');
@@ -821,13 +905,13 @@ function renderTimesheets() {
         const actions = timesheetActions(r);
         if (actions.childElementCount) status.append(actions);
 
-        const out = r.clock_out ? timeOf(r.clock_out) : (r.on_break_since ? 'on break' : '');
+        const out = r.clock_out ? timeOf(r.clock_out, r.timezone) : (r.on_break_since ? 'on break' : '');
         return makeRow([
             withSub(r.full_name, r.staff_id),
             r.date,
-            withSub(friendlyShiftType(r.shift_type), [r.location_name, `${hoursText(r.hours)} scheduled`].filter(Boolean).join(' · ')),
-            timeWithDistance(timeOf(r.clock_in), r.clock_in_distance_m),
-            timeWithDistance(out, r.clock_out_distance_m),
+            withSub(shiftTimes(r), [r.location_name, hoursText(r.hours)].filter(Boolean).join(' · ')),
+            timeWithDistance(timeOf(r.clock_in, r.clock_in && r.timezone), r.clock_in_distance_m, r.late_minutes ? `${r.late_minutes} min late` : ''),
+            timeWithDistance(out, r.clock_out_distance_m, r.left_early_minutes ? `left ${r.left_early_minutes} min early` : ''),
             r.clock_in ? `${r.break_minutes}m` : '',
             workedCell(r),
             status,
@@ -902,7 +986,7 @@ async function loadPendingTimesheets() {
             withSub(r.full_name, r.staff_id),
             r.date,
             withSub(friendlyShiftType(r.shift_type), r.location_name),
-            `${timeOf(r.clock_in)} – ${timeOf(r.clock_out)}`,
+            withSub(`${timeOf(r.clock_in, r.timezone)} – ${timeOf(r.clock_out, r.timezone)}`, `scheduled ${shiftTimes(r)}`),
             workedCell(r),
             timesheetActions(r),
         ])));
@@ -930,17 +1014,20 @@ async function approveTimesheet(r) {
 }
 
 // <input type="datetime-local"> works in local time without a timezone
-function toLocalInput(iso) {
+// <input type="datetime-local"> value for an instant, in the shift's timezone
+function toLocalInput(iso, tz) {
     if (!iso) return '';
-    const d = new Date(iso);
-    return `${localDateString(d)}T${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    const p = partsIn(iso, tz);
+    return `${p.date}T${p.time}`;
 }
 
 function openAdjust(r) {
     adjusting = r;
-    el('adjustTitle').textContent = `Correct timesheet: ${r.full_name}, ${r.date} (${friendlyShiftType(r.shift_type)})`;
-    el('adjustIn').value = toLocalInput(r.clock_in);
-    el('adjustOut').value = toLocalInput(r.clock_out);
+    el('adjustTitle').textContent = `Correct timesheet: ${r.full_name}, ${r.date}`;
+    // Pre-fill with the clock times, or the scheduled times if they never clocked in
+    el('adjustIn').value = toLocalInput(r.clock_in || r.start_at, r.timezone);
+    el('adjustOut').value = toLocalInput(r.clock_out || (r.clock_in ? '' : r.end_at), r.timezone);
+    el('adjustTzHint').textContent = `Scheduled ${shiftTimes(r)}. Enter times in ${tzCity(r.timezone)} time (${r.timezone}).`;
     el('adjustBreak').value = r.break_minutes || 0;
     el('adjustNote').value = '';
     el('adjustPanel').classList.remove('hidden');
@@ -956,11 +1043,11 @@ async function saveAdjustment() {
     if (!el('adjustIn').value) return setStatus('timesheetStatus', 'Enter the clock-in time.', 'error');
     const payload = {
         ...shiftRef(adjusting),
-        clock_in: new Date(el('adjustIn').value).toISOString(),
+        clock_in: el('adjustIn').value,   // site-local time; the API applies the location's timezone
         break_minutes: Number(el('adjustBreak').value || 0),
         note: el('adjustNote').value.trim(),
     };
-    if (el('adjustOut').value) payload.clock_out = new Date(el('adjustOut').value).toISOString();
+    if (el('adjustOut').value) payload.clock_out = el('adjustOut').value;
     try {
         const result = await api('/timesheets/adjust', { method: 'POST', body: JSON.stringify(payload) });
         setStatus('timesheetStatus', result.message, 'success');
@@ -980,21 +1067,23 @@ function csvCell(value) {
     return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
-function localDateTime(iso) {
-    return iso ? toLocalInput(iso).replace('T', ' ') : '';
+function localDateTime(iso, tz) {
+    return iso ? toLocalInput(iso, tz).replace('T', ' ') : '';
 }
 
 function exportTimesheetsCsv() {
     if (timesheetRows.length === 0) return setStatus('timesheetStatus', 'Nothing to export for this period.', 'error');
-    const header = ['Staff ID', 'Name', 'Job title', 'Date', 'Location', 'Shift', 'Scheduled hours', 'Clock in', 'Clock out',
-                    'Break minutes', 'Worked hours', 'Difference', 'Timesheet status', 'Approved by', 'Corrected by', 'Correction note',
+    const header = ['Staff ID', 'Name', 'Job title', 'Date', 'Location', 'Shift', 'Scheduled start', 'Scheduled end', 'Scheduled hours',
+                    'Clock in', 'Clock out', 'Break minutes', 'Worked hours', 'Difference', 'Timesheet status', 'Approved by',
+                    'Corrected by', 'Correction note', 'Timezone', 'Minutes late', 'Minutes left early',
                     'Clock-in distance from site (m)', 'Clock-out distance from site (m)'];
     const lines = timesheetRows.map(r => [
-        r.staff_id, r.full_name, r.job_title, r.date, r.location_name, friendlyShiftType(r.shift_type), r.hours,
-        localDateTime(r.clock_in), localDateTime(r.clock_out), r.clock_in ? Number(r.break_minutes) : '',
+        r.staff_id, r.full_name, r.job_title, r.date, r.location_name, friendlyShiftType(r.shift_type), r.start_time, r.end_time, r.hours,
+        localDateTime(r.clock_in, r.timezone), localDateTime(r.clock_out, r.timezone), r.clock_in ? Number(r.break_minutes) : '',
         r.worked_hours === null || r.worked_hours === undefined ? '' : Number(r.worked_hours),
         r.worked_hours === null || r.worked_hours === undefined ? '' : Math.round((r.worked_hours - r.hours) * 100) / 100,
-        r.timesheet_status, r.timesheet_approved_by || '', r.adjusted_by || '', r.adjust_note || '',
+        r.timesheet_status, r.timesheet_approved_by || '', r.adjusted_by || '', r.adjust_note || '', r.timezone,
+        r.late_minutes ?? '', r.left_early_minutes ?? '',
         r.clock_in_distance_m === null || r.clock_in_distance_m === undefined ? '' : Number(r.clock_in_distance_m),
         r.clock_out_distance_m === null || r.clock_out_distance_m === undefined ? '' : Number(r.clock_out_distance_m),
     ]);
@@ -1029,13 +1118,24 @@ function getPosition() {
     });
 }
 
-function timeWithDistance(text, distance) {
-    if (!text || distance === null || distance === undefined) return text;
+// A clock time with small notes under it: lateness (red) and distance from the site
+function timeWithDistance(text, distance, lateNote = '') {
+    const hasDistance = distance !== null && distance !== undefined;
+    if (!text || (!hasDistance && !lateNote)) return text;
     const wrap = document.createElement('div');
-    const note = document.createElement('div');
-    note.className = 'geo-note';
-    note.textContent = `${Math.round(distance)} m from site`;
-    wrap.append(text, note);
+    wrap.append(text);
+    if (lateNote) {
+        const late = document.createElement('div');
+        late.className = 'note-late';
+        late.textContent = lateNote;
+        wrap.append(late);
+    }
+    if (hasDistance) {
+        const note = document.createElement('div');
+        note.className = 'geo-note';
+        note.textContent = `${Math.round(distance)} m from site`;
+        wrap.append(note);
+    }
     return wrap;
 }
 
@@ -1096,4 +1196,11 @@ async function turnOffGeofence() {
 
 document.addEventListener('input', e => {
     if (e.target && (e.target.id === 'geoLat' || e.target.id === 'geoLng')) updateMapLink();
+});
+
+document.addEventListener('input', e => {
+    if (e.target && ['shiftStart', 'shiftEnd'].includes(e.target.id)) updateShiftLength();
+});
+document.addEventListener('change', e => {
+    if (e.target && e.target.id === 'shiftLocation') updateShiftLength();
 });

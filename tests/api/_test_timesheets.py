@@ -18,8 +18,10 @@ for sid, role, locs in [("TM", "MANAGER", [LX]), ("T1", "STAFF", [LX]), ("T2", "
 TM, T1, T2 = u("TM"), u("T1"), u("T2")
 def sched(sid, d, typ="MORNING_SHIFT", hours=8, loc=None):
     return ev("POST", "/shifts/log", TA, {"staff_id": sid, "date": d, "shift_type": typ, "hours": hours, "location_id": loc or LX})[1]["shift_id"]
-s1 = sched("T1", "2027-03-01"); r1 = {"date": "2027-03-01", "shift_id": s1}
-s1b = sched("T1", "2027-03-01", "NIGHT_SHIFT", 6)
+def sched_times(sid, d, start, end, loc=None):
+    return ev("POST", "/shifts/log", TA, {"staff_id": sid, "date": d, "start_time": start, "end_time": end, "location_id": loc or LX})[1]["shift_id"]
+s1 = sched_times("T1", "2027-03-01", "07:00", "12:30"); r1 = {"date": "2027-03-01", "shift_id": s1}
+s1b = sched_times("T1", "2027-03-01", "12:30", "18:30")
 def clock(c, ref, action): return ev("POST", "/shifts/clock", c, {**ref, "action": action})
 def ts(c, **q): return ev("GET", "/timesheets", c, query={"from": "2027-03-01", "to": "2027-03-07", **q})
 def row(c, sid): return next(r for r in ts(c)[1]["timesheets"] if r["shift_id"] == sid)
@@ -36,7 +38,8 @@ at(6, 55)
 s, b = clock(T1, r1, "IN"); check("clock in", s, 200)
 check("status IN_PROGRESS + time stored", (row(TA, s1)["timesheet_status"], row(TA, s1)["clock_in"]), ("IN_PROGRESS", "2027-03-01T06:55:00+00:00"))
 check("double clock-in -> 409", clock(T1, r1, "IN")[0], 409)
-check("can't clock into 2nd shift while clocked in", clock(T1, {"date": "2027-03-01", "shift_id": s1b}, "IN")[0], 409)
+s, b = clock(T1, {"date": "2027-03-01", "shift_id": s1b}, "IN")
+check("2nd shift (12:30) can't be clocked into at 06:55", (s, b["error"]), (400, "Too early: you can clock in from 12:00 today (30 minutes before the shift starts)."))
 check("2nd shift unchanged", "clock_in" in row(TA, s1b) and row(TA, s1b)["clock_in"] is None, True)
 check("profile marker set", T.items[("ORG#ts", "STAFF#T1")].get("ActiveShift"), f"2027-03-01#{s1}")
 check("started shift can't be edited", ev("POST", "/shifts/update", TA, {"staff_id": "T1", **r1, "hours": 4})[0], 409)
@@ -47,6 +50,7 @@ check("double break start -> 409", clock(T1, r1, "BREAK_START")[0], 409)
 at(10, 30); s, b = clock(T1, r1, "BREAK_END"); check("break end = 30 min", (s, row(TA, s1)["break_minutes"]), (200, 30))
 check("break end again -> 409", clock(T1, r1, "BREAK_END")[0], 409)
 at(12, 0); clock(T1, r1, "BREAK_START")
+at(12, 10); check("can't clock into 2nd shift while still clocked in to 1st", clock(T1, {"date": "2027-03-01", "shift_id": s1b}, "IN")[0], 409)
 at(12, 15); s, b = clock(T1, r1, "OUT")   # clocking out while on a break ends it
 r = row(TA, s1)
 check("clock out on break: 45 min breaks, 4.58h worked", (s, r["break_minutes"], r["worked_hours"], r["timesheet_status"], r["on_break_since"]), (200, 45, 4.58, "SUBMITTED", None))
@@ -80,7 +84,7 @@ check("approve twice -> 409", ev("POST", "/timesheets/approve", TM, ref1)[0], 40
 
 # manager's own timesheet
 sm = sched("TM", "2027-03-01", "AFTERNOON_SHIFT", 8); refm = {"staff_id": "TM", "date": "2027-03-01", "shift_id": sm}
-at(14, 0); clock(TM, refm, "IN"); at(22, 0); clock(TM, refm, "OUT")
+at(14, 45); clock(TM, refm, "IN"); at(22, 0); clock(TM, refm, "OUT")
 check("manager can't approve own timesheet", ev("POST", "/timesheets/approve", TM, refm)[0], 403)
 check("manager can't correct own timesheet", ev("POST", "/timesheets/adjust", TM, {**refm, "clock_in": "2027-03-01T13:00:00Z", "note": "fix"})[0], 403)
 check("admin approves manager's", ev("POST", "/timesheets/approve", TA, refm)[0], 200)
@@ -89,7 +93,7 @@ check("admin approves manager's", ev("POST", "/timesheets/approve", TA, refm)[0]
 ref1b = {"staff_id": "T1", "date": "2027-03-01", "shift_id": s1b}
 check("note required", ev("POST", "/timesheets/adjust", TM, {**ref1b, "clock_in": "2027-03-01T22:00:00Z", "clock_out": "2027-03-02T04:00:00Z"})[0], 400)
 check("out before in -> 400", ev("POST", "/timesheets/adjust", TM, {**ref1b, "clock_in": "2027-03-01T22:00:00Z", "clock_out": "2027-03-01T21:00:00Z", "note": "fix"})[0], 400)
-check("no timezone -> 400", ev("POST", "/timesheets/adjust", TM, {**ref1b, "clock_in": "2027-03-01T22:00:00", "note": "fix"})[0], 400)
+check("bad date-time -> 400", ev("POST", "/timesheets/adjust", TM, {**ref1b, "clock_in": "not-a-time", "note": "fix"})[0], 400)
 check(">24h -> 400", ev("POST", "/timesheets/adjust", TM, {**ref1b, "clock_in": "2027-03-01T22:00:00Z", "clock_out": "2027-03-02T23:00:00Z", "note": "fix"})[0], 400)
 check("break >= shift -> 400", ev("POST", "/timesheets/adjust", TM, {**ref1b, "clock_in": "2027-03-01T22:00:00Z", "clock_out": "2027-03-01T23:00:00Z", "break_minutes": 60, "note": "fix"})[0], 400)
 check("fractional break -> 400", ev("POST", "/timesheets/adjust", TM, {**ref1b, "clock_in": "2027-03-01T22:00:00Z", "clock_out": "2027-03-02T04:00:00Z", "break_minutes": 2.5, "note": "fix"})[0], 400)

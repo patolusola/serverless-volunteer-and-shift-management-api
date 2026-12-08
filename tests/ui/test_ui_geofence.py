@@ -1,7 +1,7 @@
 """Browser test - run with:  python3 tests/ui/test_ui_geofence.py"""
 import json, re, sys, os, datetime as dt
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _setup import FRONT, launch_browser, expect, finish
+from _setup import FRONT, launch_browser, expect, finish, shift_now
 import boto3, app
 from playwright.sync_api import sync_playwright
 from urllib.parse import urlparse, parse_qs
@@ -17,7 +17,7 @@ for sid, name, role in [("MGR1", "Bola Manager", "MANAGER"), ("S001", "Ada Obi",
     call("ADMIN", "POST", "/volunteers", {"staff_id": sid, "full_name": name, "email": f"x+{sid}@gmail.com", "password": "Password123", "role": role, "location_ids": [L]})
 today = dt.date.today().isoformat()
 for sid in ["S001", "S002"]:
-    call("ADMIN", "POST", "/shifts/log", {"staff_id": sid, "date": today, "shift_type": "MORNING_SHIFT", "hours": 8, "location_id": L})
+    call("ADMIN", "POST", "/shifts/log", {"staff_id": sid, **shift_now(), "location_id": L})
 
 def handler(route, request):
     u = urlparse(request.url)

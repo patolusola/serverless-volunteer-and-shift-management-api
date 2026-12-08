@@ -3,7 +3,7 @@
 # answered by the real Lambda code (with in-memory fake AWS).
 import json, sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _setup import FRONT, launch_browser, expect, finish
+from _setup import FRONT, launch_browser, expect, finish, shift_now
 import boto3, app
 from playwright.sync_api import sync_playwright
 
@@ -51,16 +51,19 @@ with sync_playwright() as p:
 
     # Staff logs two shifts
     ada = page_for("ada-token")
-    for d, t in [("2026-12-01", "MORNING_SHIFT"), ("2026-12-02", "NIGHT_SHIFT")]:
-        ada.fill("#shiftDate", d); ada.select_option("#shiftType", t); ada.fill("#shiftHours", "8"); ada.click("#saveShiftBtn")
+    for d, t in [("2026-12-01", ("07:00", "15:00")), ("2026-12-02", ("22:00", "06:00"))]:
+        ada.fill("#shiftDate", d); ada.fill("#shiftStart", t[0]); ada.fill("#shiftEnd", t[1]); ada.click("#saveShiftBtn")
         ada.wait_for_selector("#shiftStatus.success")
     expect("approved once" in ada.inner_text("#shiftStatus"), "staff shift request is sent for approval")
-    ada.fill("#shiftDate", "2026-12-01"); ada.select_option("#shiftType", "MORNING_SHIFT"); ada.fill("#shiftHours", "8"); ada.click("#saveShiftBtn")
+    ada.fill("#shiftDate", "2026-12-01"); ada.fill("#shiftStart", "14:00"); ada.fill("#shiftEnd", "18:00"); ada.click("#saveShiftBtn")
     ada.wait_for_selector("#shiftStatus.error"); expect("already has" in ada.inner_text("#shiftStatus"), "double-booking is refused")
     # staff edits one: change hours to 6
     ada.click("#shiftsTableBody tr:has-text('2026-12-02') button:has-text('Edit')")
     expect(ada.inner_text("#shiftFormTitle").startswith("Edit shift"), "Edit opens the shift form")
-    ada.fill("#shiftHours", "6"); ada.click("#saveShiftBtn"); ada.wait_for_selector("#shiftStatus.success")
+    expect(ada.inner_text("#shiftLength") == "8h, ends next day", "form shows length of an overnight shift")
+    ada.fill("#shiftEnd", "04:00"); ada.click("#saveShiftBtn"); ada.wait_for_selector("#shiftStatus.success:has-text('updated')")
+    ada.wait_for_selector("#shiftsTableBody tr:has-text('22:00–04:00 (overnight)')")
+    expect(ada.query_selector("#shiftsTableBody tr:has-text('22:00–04:00 (overnight)'):has-text('6')") is not None, "edited overnight shift shows new times and 6 hours")
     ada.wait_for_timeout(300)
 
     # Admin approves one, rejects the other, adds one for the XSS-named staff
@@ -70,7 +73,7 @@ with sync_playwright() as p:
     adm.click("#pendingTableBody tr:has-text('2026-12-01') button:has-text('Approve')"); adm.wait_for_selector("#pendingStatus.success")
     adm.wait_for_timeout(300)
     adm.click("#pendingTableBody tr:has-text('2026-12-02') button:has-text('Reject')"); adm.wait_for_selector("#pendingStatus.success")
-    adm.fill("#shiftStaffId", "S002"); adm.fill("#shiftDate", "2026-12-03"); adm.fill("#shiftHours", "7"); adm.click("#saveShiftBtn")
+    adm.fill("#shiftStaffId", "S002"); adm.fill("#shiftDate", "2026-12-03"); adm.fill("#shiftStart", "09:00"); adm.fill("#shiftEnd", "16:00"); adm.click("#saveShiftBtn")
     adm.wait_for_selector("#shiftStatus.success"); adm.wait_for_timeout(300)
 
     ada.reload(); ada.wait_for_selector("#shiftsTableBody tr:has-text('Rejected')"); ada.wait_for_timeout(300)

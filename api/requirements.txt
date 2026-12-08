@@ -1,0 +1,4 @@
+# Bundled into the Lambda package by the deploy pipeline.
+# Timezone database, so shift times work for any IANA timezone (Europe/London,
+# Europe/Amsterdam, ...) whether or not the Lambda runtime ships one.
+tzdata>=2024.1

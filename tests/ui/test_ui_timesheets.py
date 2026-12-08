@@ -1,7 +1,7 @@
 """Browser test - run with:  python3 tests/ui/test_ui_timesheets.py"""
 import json, sys, os, datetime as dt
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _setup import FRONT, launch_browser, expect, finish
+from _setup import FRONT, launch_browser, expect, finish, shift_now
 import boto3, app
 from playwright.sync_api import sync_playwright
 from urllib.parse import urlparse, parse_qs
@@ -16,11 +16,12 @@ def call(user, method, path, body=None, query=None):
 L = call("ADMIN", "POST", "/locations", {"name": "Ikeja"})[1]["location_id"]
 for sid, name, role in [("MGR1", "Bola Manager", "MANAGER"), ("S001", "Ada Obi", "STAFF"), ("S002", "Chidi Eze", "STAFF")]:
     call("ADMIN", "POST", "/volunteers", {"staff_id": sid, "full_name": name, "email": f"x+{sid}@gmail.com", "password": "Password123", "role": role, "location_ids": [L]})
-today = dt.date.today()
-call("ADMIN", "POST", "/shifts/log", {"staff_id": "S001", "date": today.isoformat(), "shift_type": "MORNING_SHIFT", "hours": 8, "location_id": L})
-_, b = call("ADMIN", "POST", "/shifts/log", {"staff_id": "S002", "date": today.isoformat(), "shift_type": "MORNING_SHIFT", "hours": 8, "location_id": L})
+NOW = shift_now()   # shifts that started 10 minutes ago
+today = NOW["date"]
+call("ADMIN", "POST", "/shifts/log", {"staff_id": "S001", **NOW, "location_id": L})
+_, b = call("ADMIN", "POST", "/shifts/log", {"staff_id": "S002", **NOW, "location_id": L})
 # Chidi worked earlier today (simulate via correction by admin so we have realistic numbers)
-call("ADMIN", "POST", "/timesheets/adjust", {"staff_id": "S002", "date": today.isoformat(), "shift_id": b["shift_id"],
+call("ADMIN", "POST", "/timesheets/adjust", {"staff_id": "S002", "date": today, "shift_id": b["shift_id"],
      "clock_in": f"{today}T06:58:00Z", "clock_out": f"{today}T15:40:00Z", "break_minutes": 30, "note": "Paper timesheet"})
 
 def handler(route, request):

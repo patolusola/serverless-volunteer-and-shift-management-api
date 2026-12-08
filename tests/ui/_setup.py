@@ -32,3 +32,13 @@ def finish(errors):
         print("JavaScript errors on the page:", errors)
         sys.exit(1)
     print("PASS no JavaScript errors on the page")
+
+
+def shift_now(hours=8, tz="Europe/London"):
+    """Date/start/end for a shift that started 10 minutes ago (site-local time),
+    so clock-in tests work whatever time of day they run."""
+    import datetime as _dt
+    from zoneinfo import ZoneInfo
+    start = _dt.datetime.now(ZoneInfo(tz)) - _dt.timedelta(minutes=10)
+    end = start + _dt.timedelta(hours=hours)
+    return {"date": start.date().isoformat(), "start_time": start.strftime("%H:%M"), "end_time": end.strftime("%H:%M")}

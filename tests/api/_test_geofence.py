@@ -25,7 +25,15 @@ loc = next(l for l in ev("GET", "/me", G1)[1]["locations"] if l["location_id"] =
 check("staff /me shows geofence", loc["geofence"], {"latitude": 6.6018, "longitude": 3.3515, "radius_m": 200})
 check("unfenced location shows null", next(l for l in ev("GET", "/me", G1)[1]["locations"] if l["location_id"] == GN)["geofence"], None)
 
-today = _dt.date.today().isoformat()
+# Controllable clock, on a winter day (UK time = UTC)
+class GeoClock(_dt.datetime):
+    current = _dt.datetime(2027, 1, 15, 7, 5, tzinfo=_dt.timezone.utc)
+    @classmethod
+    def now(cls, tz=None): return cls.current
+real_dt = app.datetime
+app.datetime = GeoClock
+def at(h, m=0): GeoClock.current = _dt.datetime(2027, 1, 15, h, m, tzinfo=_dt.timezone.utc)
+today = "2027-01-15"
 def sched(typ, loc):
     return ev("POST", "/shifts/log", GA, {"staff_id": "G1", "date": today, "shift_type": typ, "hours": 8, "location_id": loc})[1]["shift_id"]
 sa, sb, sc = sched("MORNING_SHIFT", GL), sched("AFTERNOON_SHIFT", GL), sched("NIGHT_SHIFT", GN)
@@ -46,13 +54,16 @@ check("stores distance + accuracy only (no coordinates)", (it["ClockInDistanceM"
 s, b = ev("POST", "/shifts/clock", G1, {**ra, "action": "OUT", "position": {"latitude": "junk"}})
 check("bad GPS at clock-out doesn't block it", s, 200)
 check("no clock-out distance recorded for junk", T.get_item(Key=app.shift_key("geo", "G1", today, sa))["Item"].get("ClockOutDistanceM"), None)
-check("inside fence clock-in", cin(rb, pos(dlat=0.0005))[0], 200)
+at(14, 50); check("inside fence clock-in", cin(rb, pos(dlat=0.0005))[0], 200)
+at(15, 30)
 s, b = ev("POST", "/shifts/clock", G1, {**rb, "action": "OUT", "position": pos(dlat=0.05)})
 check("clock-out far away allowed, distance recorded", (s, int(T.get_item(Key=app.shift_key("geo", "G1", today, sb))["Item"]["ClockOutDistanceM"])), (200, 5560))
-check("unfenced site needs no position", cin(rc)[0], 200)
+at(22, 50); check("unfenced site needs no position", cin(rc)[0], 200)
 ev("POST", "/shifts/clock", G1, {**rc, "action": "OUT"})
 row_b = next(r for r in ev("GET", "/timesheets", GM, query={"from": today, "to": today})[1]["timesheets"] if r["shift_id"] == sb)
 check("timesheet shows distances", (row_b["clock_in_distance_m"], row_b["clock_out_distance_m"]), (56, 5560))
 s, b = ev("POST", "/locations/update", GA, {"location_id": GL, "geofence": None})
 check("turn geofence off", (s, b["message"], next(l for l in ev("GET", "/locations", GA)[1]["locations"] if l["location_id"] == GL)["geofence"]), (200, "Geofence turned off.", None))
 check("rename still works alongside", ev("POST", "/locations/update", GA, {"location_id": GL, "name": "Ikeja HQ"})[0], 200)
+
+app.datetime = real_dt

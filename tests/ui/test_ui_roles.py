@@ -1,7 +1,7 @@
 """Browser test - run with:  python3 tests/ui/test_ui_roles.py"""
 import json, sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _setup import FRONT, launch_browser, expect, finish
+from _setup import FRONT, launch_browser, expect, finish, shift_now
 import boto3, app
 from playwright.sync_api import sync_playwright
 from urllib.parse import urlparse, parse_qs
@@ -67,10 +67,10 @@ with sync_playwright() as p:
     # ---- STAFF: requests shifts
     ada = page_for("S001")
     expect([o.inner_text() for o in ada.query_selector_all("#shiftLocation option")] == ["Ikeja"], "staff can only pick their own location")
-    ada.fill("#shiftDate", "2026-12-07"); ada.fill("#shiftHours", "8"); ada.click("#saveShiftBtn"); ok(ada, "#shiftStatus")
+    ada.fill("#shiftDate", "2026-12-07"); ada.click("#saveShiftBtn"); ok(ada, "#shiftStatus")
     chidi = page_for("S002")
     chidi.select_option("#shiftLocation", label="Lekki")
-    chidi.fill("#shiftDate", "2026-12-07"); chidi.select_option("#shiftType", "NIGHT_SHIFT"); chidi.fill("#shiftHours", "10"); chidi.click("#saveShiftBtn"); ok(chidi, "#shiftStatus")
+    chidi.fill("#shiftDate", "2026-12-07"); chidi.fill("#shiftStart", "22:00"); chidi.fill("#shiftEnd", "08:00"); chidi.click("#saveShiftBtn"); ok(chidi, "#shiftStatus")
     expect(not any(chidi.is_visible(c) for c in ["#pendingCard", "#locationsCard", "#staffFormCard", "#rosterCard"]), "staff see no admin/manager panels")
 
     # ---- MANAGER: sees only Ikeja; approves Ada; can't see Chidi's Lekki shift; adds a staff member
@@ -84,7 +84,7 @@ with sync_playwright() as p:
     mgr.wait_for_selector("#staffTableBody tr:has-text('Dayo New')")
     expect(sorted(r.inner_text().split("\t")[0] for r in mgr.query_selector_all("#staffTableBody tr")) == ["MGR1", "S001", "S002", "S003"], "manager roster = self + staff at their location")
     # manager schedules Dayo directly
-    mgr.fill("#shiftStaffId", "S003"); mgr.fill("#shiftDate", "2026-12-08"); mgr.fill("#shiftHours", "6"); mgr.click("#saveShiftBtn"); expect("approved" in ok(mgr, "#shiftStatus"), "manager-scheduled shift is approved straight away")
+    mgr.fill("#shiftStaffId", "S003"); mgr.fill("#shiftDate", "2026-12-08"); mgr.fill("#shiftStart", "08:00"); mgr.fill("#shiftEnd", "14:00"); mgr.click("#saveShiftBtn"); expect("approved" in ok(mgr, "#shiftStatus"), "manager-scheduled shift is approved straight away")
     mgr.wait_for_timeout(400)
 
     adm.reload(); adm.wait_for_selector("#shiftsTableBody tr:has-text('Dayo New')"); adm.wait_for_timeout(400)
