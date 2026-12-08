@@ -1,24 +1,61 @@
-name: Deploy Serverless API
+name: Test and Deploy
 
-# Runs every time I push to the "main" branch.
+# Pull requests to main: run the tests only.
+# Pushes to main: run the tests, and deploy only if they all pass.
 on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
 
-# Lets GitHub ask AWS for short-lived credentials (OIDC) - no stored keys.
+# Nothing gets write access by default; the deploy job asks for what it needs.
 permissions:
-  id-token: write
   contents: read
 
-# Never run two deploys at once (they would fight over the Terraform state).
-concurrency:
-  group: deploy-main
-  cancel-in-progress: false
-
 jobs:
-  build-and-deploy:
+  test:
+    name: Run tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12" # same as the Lambda runtime
+
+      - name: Setup Node (for the JavaScript syntax check)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install browser for the UI tests
+        run: |
+          pip install playwright==1.63.0
+          python -m playwright install --with-deps chromium
+
+      # API + notifier tests, JavaScript syntax check, and browser tests.
+      # Uses in-memory stand-ins for AWS - no credentials needed.
+      - name: Run all tests
+        run: python tests/run_tests.py --ui
+
+  build-and-deploy:
+    name: Deploy to AWS
+    needs: test # never deploys if any test failed
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # Lets GitHub ask AWS for short-lived credentials (OIDC) - no stored keys.
+    permissions:
+      id-token: write
+      contents: read
+    # Never run two deploys at once (they would fight over the Terraform state).
+    concurrency:
+      group: deploy-main
+      cancel-in-progress: false
     env:
       # Repository variable (Settings > Secrets and variables > Actions > Variables)
       TF_VAR_sender_email: ${{ vars.SENDER_EMAIL }}
