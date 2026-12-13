@@ -1009,7 +1009,7 @@ def conditional_update(item, set_values, remove_fields=()):
         raise
 
 
-def log_shift(caller, body, query):
+def log_shift(caller, body, query, bulk=False):
     # Staff log for themselves; admins and managers can also log for others.
     if caller.is_reviewer and body.get("staff_id"):
         staff_id = clean_staff_id(body.get("staff_id"))
@@ -1069,6 +1069,8 @@ def log_shift(caller, body, query):
     if auto_approve:
         item["ReviewedBy"] = caller.staff_id
         item["ReviewedAt"] = now
+    if bulk:
+        item["Bulk"] = True   # part of a batch: one summary email instead of one per shift
     table.put_item(Item=item)
 
     if status == "PENDING":
@@ -2042,6 +2044,138 @@ def leave_balance(caller, body, query):
     return response(200, {"staff_id": staff_id, **holiday_summary(profile, person_leave(caller.org_id, staff_id), year)})
 
 
+# ---------------------------------------------------------------- bulk scheduling
+#
+# Repeating shifts and "copy week" create many shifts at once. Each date is
+# checked with the normal rules; dates that clash (leave, overlaps, ...) are
+# skipped and reported instead of failing the whole request. People get ONE
+# summary email instead of one per shift (a NOTICE record the notifier sends).
+
+MAX_REPEAT_WEEKS = 12
+MAX_BULK_SHIFTS = 150
+NOTICE_TTL_DAYS = 7
+
+
+def queue_notice(org_id, staff_id, subject, message):
+    """Ask the notifier to email one person (picked up from the table's stream)."""
+    notice_id = uuid.uuid4().hex[:12]
+    table.put_item(Item={
+        "PK": staff_shifts_pk(org_id, staff_id),
+        "SK": f"NOTICE#{now_iso()}#{notice_id}",
+        "Type": "NOTICE",
+        "OrgId": org_id,
+        "StaffId": staff_id,
+        "Subject": subject,
+        "Message": message,
+        "ExpiresAt": int(datetime.now(timezone.utc).timestamp()) + NOTICE_TTL_DAYS * 86400,  # DynamoDB TTL
+    })
+
+
+def notify_scheduled(org_id, created, actor_id):
+    """One email per person listing the shifts just scheduled for them."""
+    by_person = {}
+    for c in created:
+        if c["staff_id"] != actor_id:
+            by_person.setdefault(c["staff_id"], []).append(c)
+    for staff_id, shifts in by_person.items():
+        shifts.sort(key=lambda c: (c["date"], c["start_time"]))
+        lines = []
+        for c in shifts[:20]:
+            day = date_cls.fromisoformat(c["date"]).strftime("%a %-d %b %Y")
+            where = f" at {c['location_name']}" if c.get("location_name") else ""
+            lines.append(f"• {day}, {c['start_time']}–{c['end_time']}{where}")
+        if len(shifts) > 20:
+            lines.append(f"• …and {len(shifts) - 20} more")
+        count = f"{len(shifts)} shift{'s' if len(shifts) != 1 else ''}"
+        queue_notice(org_id, staff_id, f"You've been scheduled for {count}",
+                     f"You've been scheduled for {count}:\n" + "\n".join(lines))
+
+
+def create_many(caller, requests):
+    """Create shifts one by one; returns (created, skipped)."""
+    created, skipped = [], []
+    for req in requests:
+        try:
+            result = json.loads(log_shift(caller, req, {}, bulk=True)["body"])
+            created.append({**req, "shift_id": result["shift_id"], "status": result["status"]})
+        except ApiError as e:
+            skipped.append({"staff_id": req["staff_id"], "date": req["date"], "reason": e.message})
+    return created, skipped
+
+
+def bulk_response(created, skipped, what):
+    message = f"{what}: created {len(created)} shift(s)."
+    if skipped:
+        message += f" Skipped {len(skipped)}: " + "; ".join(f"{s['staff_id']} on {s['date']} ({s['reason']})" for s in skipped[:5])
+        if len(skipped) > 5:
+            message += f"; and {len(skipped) - 5} more"
+    return response(201 if created else 409 if skipped else 200,
+                    {"message": message, "created": created, "skipped": skipped})
+
+
+def repeat_shift(caller, body, query):
+    """The same shift on chosen weekdays for several weeks (managers/admins, for staff)."""
+    require_reviewer(caller)
+    staff_id = clean_staff_id(body.get("staff_id"))
+    if staff_id == caller.staff_id and not caller.is_admin:
+        raise ApiError(403, "Request your own shifts one at a time.")
+    start = date_cls.fromisoformat(parse_date(body.get("start_date")))
+    weekdays = body.get("weekdays")
+    if not isinstance(weekdays, list) or not weekdays or not all(isinstance(d, int) and not isinstance(d, bool) and 0 <= d <= 6 for d in weekdays):
+        raise ApiError(400, "weekdays must be a list of numbers 0-6 (0 = Monday).")
+    weeks = body.get("weeks")
+    if not isinstance(weeks, int) or isinstance(weeks, bool) or not 1 <= weeks <= MAX_REPEAT_WEEKS:
+        raise ApiError(400, f"weeks must be a whole number from 1 to {MAX_REPEAT_WEEKS}.")
+    start_time, end_time = resolve_times(body)   # validate once up front
+
+    dates = [start + timedelta(days=i) for i in range(weeks * 7) if (start + timedelta(days=i)).weekday() in set(weekdays)]
+    if len(dates) > MAX_BULK_SHIFTS:
+        raise ApiError(400, f"That would create more than {MAX_BULK_SHIFTS} shifts.")
+    requests = [{"staff_id": staff_id, "date": d.isoformat(), "start_time": start_time, "end_time": end_time,
+                 "location_id": body.get("location_id")} for d in dates]
+    created, skipped = create_many(caller, requests)
+    locations = get_locations(caller.org_id)
+    for c in created:
+        c["location_name"] = locations.get(c.get("location_id"), {}).get("Name", "")
+    notify_scheduled(caller.org_id, created, caller.staff_id)
+    return bulk_response(created, skipped, "Repeating shift")
+
+
+def copy_week(caller, body, query):
+    """Copy the approved shifts of one week into another (same weekday, times,
+    person and location). Managers copy only shifts at their locations."""
+    require_reviewer(caller)
+    def monday(value, label):
+        d = date_cls.fromisoformat(parse_date(value))
+        return d - timedelta(days=d.weekday())
+    source, target = monday(body.get("from_week"), "from_week"), monday(body.get("to_week"), "to_week")
+    if source == target:
+        raise ApiError(400, "Choose a different week to copy into.")
+    location_filter = str(body.get("location_id") or "").strip().lower()
+
+    items = query_all(IndexName="GSI1",
+                      KeyConditionExpression=Key("GSI1PK").eq(org_shifts_gsi_pk(caller.org_id))
+                      & Key("GSI1SK").between(f"{source.isoformat()}#", f"{(source + timedelta(days=6)).isoformat()}#~"))
+    offset = target - source
+    requests = []
+    for item in sorted(items, key=lambda i: (i["Date"], i.get("StartAt", ""))):
+        if effective_status(item) != "APPROVED" or shift_authority(caller, item) not in ("admin", "manager"):
+            continue
+        if location_filter and item.get("LocationId") != location_filter:
+            continue
+        start_time, end_time, _ = item_times(item)
+        requests.append({"staff_id": item["StaffId"], "start_time": start_time, "end_time": end_time,
+                         "date": (date_cls.fromisoformat(item["Date"]) + offset).isoformat(),
+                         "location_id": item.get("LocationId"), "location_name": item.get("LocationName", "")})
+    if not requests:
+        raise ApiError(400, f"No approved shifts to copy in the week of {source.isoformat()}.")
+    if len(requests) > MAX_BULK_SHIFTS:
+        raise ApiError(400, f"That week has more than {MAX_BULK_SHIFTS} shifts; copy one location at a time.")
+    created, skipped = create_many(caller, requests)
+    notify_scheduled(caller.org_id, created, caller.staff_id)
+    return bulk_response(created, skipped, f"Copied week of {source.isoformat()}")
+
+
 ROUTES = {
     ("GET", "/me"): get_me,
     ("GET", "/locations"): list_locations,
@@ -2055,6 +2189,8 @@ ROUTES = {
     ("POST", "/volunteers/email"): set_staff_email,
     ("GET", "/shifts"): list_shifts,
     ("POST", "/shifts/log"): log_shift,
+    ("POST", "/shifts/repeat"): repeat_shift,
+    ("POST", "/shifts/copy-week"): copy_week,
     ("POST", "/shifts/review"): review_shift,
     ("POST", "/shifts/update"): update_shift,
     ("POST", "/shifts/cancel"): cancel_shift,

@@ -131,7 +131,7 @@ resource "aws_lambda_event_source_mapping" "notifier_stream" {
         eventName = ["INSERT", "MODIFY"]
         dynamodb = {
           NewImage = {
-            Type = { S = ["SHIFT", "STAFF", "LEAVE"] }
+            Type = { S = ["SHIFT", "STAFF", "LEAVE", "NOTICE"] }
           }
         }
       })

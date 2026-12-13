@@ -90,6 +90,10 @@ def decide(event_name, old, new):
     if record_type == "LEAVE":
         return decide_leave(event_name, old, new)
 
+    if record_type == "NOTICE":
+        # A ready-made message from the API (e.g. a summary of many new shifts)
+        return [("staff", new.get("Subject", APP_NAME), new.get("Message", ""))] if event_name == "INSERT" else []
+
     if record_type != "SHIFT":
         return notes
 
@@ -112,7 +116,7 @@ def decide(event_name, old, new):
                 notes.append(("reviewers", f"Shift request from {new.get('FullName')}",
                               f"{new.get('FullName')} ({staff_id}) has requested a {shift}. "
                               "It is waiting for your approval."))
-            elif status == "APPROVED" and new.get("CreatedBy") != staff_id:
+            elif status == "APPROVED" and new.get("CreatedBy") != staff_id and not new.get("Bulk"):
                 notes.append(("staff", "You've been scheduled for a shift",
                               f"You've been scheduled for a {shift}."))
         elif new.get("UpdatedBy") != staff_id and status in ("PENDING", "APPROVED"):
@@ -219,7 +223,7 @@ def render_html(subject, message):
     return (
         '<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;color:#222;">'
         f'<h2 style="color:#121212;">{html.escape(subject)}</h2>'
-        f'<p style="font-size:15px;line-height:1.5;">{html.escape(message)}</p>'
+        f'<p style="font-size:15px;line-height:1.5;">{html.escape(message).replace(chr(10), "<br>")}</p>'
         f'{link}'
         f'<p style="color:#888;font-size:12px;">You are receiving this because you have an account on {APP_NAME}.</p>'
         '</div>'

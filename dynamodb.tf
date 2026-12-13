@@ -48,6 +48,12 @@ resource "aws_dynamodb_table" "volunteer_table" {
   # Publishes every change to a stream; the email notifier listens to it.
   stream_enabled   = true
   stream_view_type = "NEW_AND_OLD_IMAGES"
+
+  # Short-lived records (e.g. queued email notices) delete themselves
+  ttl {
+    attribute_name = "ExpiresAt"
+    enabled        = true
+  }
 }
 
 # NOTE: the hard-coded admin account that used to live here has been removed.

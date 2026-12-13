@@ -83,6 +83,9 @@ All routes require `Authorization: Bearer <id_token>`.
 | POST | `/leave/cancel` | owner (pending / not started) / admin, manager | `staff_id`, `start_date`, `leave_id`, `reason` |
 | GET | `/leave/balance` | own / reviewers for their staff | `?year=`, `?staff_id=` → allowance, taken, pending, remaining |
 
+| POST | `/shifts/repeat` | admin, manager (for others) | `staff_id`, `start_date`, `weekdays` (0 = Mon … 6 = Sun), `weeks` (1–12), `start_time`, `end_time`, `location_id` → created + skipped |
+| POST | `/shifts/copy-week` | admin, manager | `from_week`, `to_week` (any date in each week), optional `location_id` → created + skipped |
+
 ### Shift lifecycle
 
 ```
@@ -105,6 +108,9 @@ staff logs ──► PENDING ──► admin approves ──► APPROVED
 - Managers and admins: click an empty cell to add a shift; click a shift to change its times, approve/reject it, or cancel it; **drag** a shift to another day or person to move it, or hold Ctrl/⌥ while dropping to copy it. All the usual rules apply (location assignment, overlaps, leave, started shifts are locked).
 - Reassigning to another person moves the shift in one DynamoDB transaction; both people are emailed.
 - Staff see a read-only "My Week" with just their own shifts and leave.
+- **Repeat weekly:** when adding a shift, pick weekdays and a number of weeks (up to 12).
+- **Copy previous week:** copies last week's approved shifts (same people, weekdays, times and locations) into the week shown.
+- Bulk actions check every date with the normal rules; clashing dates are **skipped and listed**, not fatal. Each person gets **one summary email** (a short-lived `NOTICE` record, removed by DynamoDB TTL, that the notifier sends) instead of one per shift.
 
 ## Shift times & timezones
 
@@ -235,7 +241,7 @@ python3 tests/run_tests.py --ui     # ...plus the browser tests
 - [x] Geofenced clock-in (distance-only storage)
 - [x] Leave requests, approval, shift blocking, holiday allowance and balances
 - [x] Weekly rota grid with drag-and-drop (move, copy, reassign)
-- [ ] Repeating shifts and copy week
+- [x] Repeating shifts and copy week (with one summary email per person)
 - [ ] Draft and publish schedules
 - [ ] Staff availability
 - [ ] Open shifts

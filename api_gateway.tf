@@ -46,6 +46,8 @@ locals {
     "POST /volunteers/email",
     "GET /shifts",
     "POST /shifts/log",
+    "POST /shifts/repeat",
+    "POST /shifts/copy-week",
     "POST /shifts/review",
     "POST /shifts/update",
     "POST /shifts/cancel",

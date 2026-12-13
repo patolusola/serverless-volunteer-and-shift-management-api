@@ -1451,6 +1451,7 @@ function rotaDays() {
 function setupRota() {
     rotaWeekStart = rotaWeekStart || mondayOf(new Date());
     el('rotaTitle').textContent = isReviewer() ? 'Weekly Rota' : 'My Week';
+    el('rotaCopyBtn').classList.toggle('hidden', !isReviewer());
     el('rotaLocationWrap').classList.toggle('hidden', !isReviewer() && currentUser.locations.length < 2);
     el('rotaHint').textContent = isReviewer()
         ? 'Click an empty cell to add a shift, click a shift to change it. Drag a shift to move it to another day or person (hold Ctrl or ⌥ while dropping to copy it).'
@@ -1644,13 +1645,49 @@ function openRotaAdd(person, day) {
     locLabel.append('Location', locSel);
     row.append(locLabel);
     panel.append(row);
+
+    // Repeat weekly (not for a manager's own shifts - those are requests)
+    const canRepeat = isAdmin() || person.staff_id !== currentUser.staff_id;
+    const repeatWrap = document.createElement('div');
+    repeatWrap.className = 'rota-panel-repeat';
+    if (canRepeat) {
+        const toggle = document.createElement('label');
+        toggle.className = 'checkbox';
+        const box = Object.assign(document.createElement('input'), { type: 'checkbox', id: 'rotaRepeat' });
+        toggle.append(box, ' Repeat weekly');
+        const opts = document.createElement('div');
+        opts.className = 'repeat-opts hidden';
+        const clicked = (new Date(`${day}T12:00:00Z`).getUTCDay() + 6) % 7;   // 0 = Monday
+        ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].forEach((name, i) => {
+            const l = document.createElement('label');
+            l.className = 'checkbox';
+            const c = Object.assign(document.createElement('input'), { type: 'checkbox', value: String(i), checked: i === clicked });
+            c.className = 'rota-weekday';
+            l.append(c, ` ${name}`);
+            opts.append(l);
+        });
+        const weeks = document.createElement('label');
+        weeks.className = 'checkbox';
+        weeks.append('for', Object.assign(document.createElement('input'), { type: 'number', id: 'rotaWeeks', min: 1, max: 12, value: 4 }), 'weeks');
+        opts.append(weeks);
+        box.addEventListener('change', () => opts.classList.toggle('hidden', !box.checked));
+        repeatWrap.append(toggle, opts);
+        panel.append(repeatWrap);
+    }
+
     const actions = document.createElement('div');
     actions.className = 'rota-panel-actions';
     actions.append(
-        actionButton('Add shift', '#22c55e', () => rotaCall('/shifts/log', {
-            staff_id: person.staff_id, date: day, start_time: el('rotaStart').value, end_time: el('rotaEnd').value,
-            location_id: locSel.value || undefined,
-        })),
+        actionButton('Add shift', '#22c55e', () => {
+            const base = { staff_id: person.staff_id, start_time: el('rotaStart').value, end_time: el('rotaEnd').value,
+                           location_id: locSel.value || undefined };
+            if (canRepeat && el('rotaRepeat').checked) {
+                const weekdays = [...document.querySelectorAll('.rota-weekday:checked')].map(c => Number(c.value));
+                if (!weekdays.length) return setStatus('rotaStatus', 'Tick at least one weekday to repeat on.', 'error');
+                return rotaCall('/shifts/repeat', { ...base, start_date: day, weekdays, weeks: Number(el('rotaWeeks').value) });
+            }
+            return rotaCall('/shifts/log', { ...base, date: day });
+        }),
         actionButton('Close', '#555', closeRotaPanel),
     );
     panel.append(actions);
@@ -1694,4 +1731,14 @@ function openRotaShift(s) {
     actions.append(actionButton('Close', '#555', closeRotaPanel));
     panel.append(actions);
     panel.classList.remove('hidden');
+}
+
+async function copyPreviousWeek() {
+    const days = rotaDays();
+    const prev = new Date(rotaWeekStart.getFullYear(), rotaWeekStart.getMonth(), rotaWeekStart.getDate() - 7);
+    const locSel = el('rotaLocation');
+    const where = locSel.value ? ` at ${locSel.options[locSel.selectedIndex].text}` : '';
+    if (!confirm(`Copy the approved shifts from the week of ${localDateString(prev)}${where} into this week (${days[0]} to ${days[6]})? ` +
+                 'Shifts that clash with leave or other shifts are skipped.')) return;
+    await rotaCall('/shifts/copy-week', { from_week: localDateString(prev), to_week: days[0], location_id: locSel.value || undefined });
 }

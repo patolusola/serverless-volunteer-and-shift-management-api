@@ -212,3 +212,8 @@ select:disabled, input:disabled { opacity: 0.6; }
 .chip[draggable="true"] { cursor: grab; }
 .chip.selected { box-shadow: 0 0 0 2px #FFD700; }
 .rota-panel-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+
+.repeat-opts { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin-top: 8px; }
+.repeat-opts .checkbox { color: #ddd; }
+.repeat-opts input[type="number"] { width: 70px; min-width: 0; margin: 0 6px; }
+.rota-panel-repeat { margin-top: 10px; }

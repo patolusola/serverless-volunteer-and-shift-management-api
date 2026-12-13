@@ -111,6 +111,31 @@ with sync_playwright() as p:
     mgr.click("#rotaCard button:has-text('This week')")
     mgr.wait_for_selector(cell(mgr, "S002", 0) + " .chip")
 
+    # Repeat weekly: Ada, Sat + Sun, for 2 weeks
+    mgr.click(cell(mgr, "S001", 5))
+    mgr.check("#rotaRepeat")
+    mgr.check("#rotaPanel .rota-weekday[value='6']")
+    mgr.fill("#rotaWeeks", "2")
+    if os.environ.get("SCREENSHOTS"):
+        mgr.query_selector("#rotaPanel").screenshot(path=os.path.join(os.environ["SCREENSHOTS"], "rota_repeat_panel.png"))
+    mgr.click("#rotaPanel button:has-text('Add shift')")
+    msg = ok(mgr, "#rotaStatus", "created")
+    expect("created 4 shift(s)" in msg, "repeat weekly: Sat+Sun x 2 weeks = 4 shifts")
+    mgr.wait_for_selector(cell(mgr, "S001", 6) + " .chip")
+    expect(chips(mgr, "S001", 5) == ["09:00–17:00"] and chips(mgr, "S001", 6) == ["09:00–17:00"], "repeated shifts appear this week")
+
+    # Copy previous week into next week (Ada's Sat/Sun there already exist -> skipped)
+    mgr.click("#rotaCard button[title='Next week']")
+    mgr.wait_for_selector(f"#rotaGrid .rota-cell[data-date='{day(12)}'] .chip")
+    mgr.click("#rotaCopyBtn")
+    msg = ok(mgr, "#rotaStatus", "Copied")
+    expect(any("Copy the approved shifts" in d for d in dialogs), "copy asks for confirmation first")
+    expect("created 4 shift(s)" in msg and "Skipped 2" in msg, "copy week: 4 created, 2 clashing ones skipped and listed")
+    mgr.wait_for_selector(f"#rotaGrid .rota-cell[data-staff-id='S002'][data-date='{day(7)}'] .chip")
+    expect(True, "copied shifts appear in next week")
+    mgr.click("#rotaCard button:has-text('This week')")
+    mgr.wait_for_selector(cell(mgr, "S002", 0) + " .chip")
+
     # Admin: All locations shows Lekki staff too
     adm = page_for("ADMIN")
     adm.wait_for_selector("#rotaGrid .rota-name:has-text('Dayo Lekki')")
@@ -121,8 +146,11 @@ with sync_playwright() as p:
     ada.wait_for_selector("#rotaGrid .rota-name")
     expect(ada.inner_text("#rotaTitle") == "My Week" and len(ada.query_selector_all("#rotaGrid .rota-name")) == 1, "staff see only their own week")
     expect(ada.query_selector("#rotaGrid .chip[draggable='true']") is None, "staff can't drag shifts")
-    ada.click(cell(ada, "S001", 5))
+    ada.click(cell(ada, "S001", 4))   # an empty day
     expect(ada.is_hidden("#rotaPanel"), "staff can't add shifts from the rota")
+    ada.click(cell(ada, "S001", 5) + " .chip")
+    expect(ada.is_visible("#rotaPanel") and ada.query_selector("#rotaPanel button:has-text('Save times')") is None,
+           "staff can open their shift's details, read-only")
     if os.environ.get("SCREENSHOTS"):
         mgr.query_selector("#rotaCard").screenshot(path=os.path.join(os.environ["SCREENSHOTS"], "rota_manager.png"))
         ada.query_selector("#rotaCard").screenshot(path=os.path.join(os.environ["SCREENSHOTS"], "rota_staff.png"))
