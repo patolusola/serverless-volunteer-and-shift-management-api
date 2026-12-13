@@ -37,6 +37,7 @@ def main():
     results = [
         run("API tests", [sys.executable, os.path.join(TESTS, "api", "test_api.py")]),
         run("Email notifier tests", [sys.executable, os.path.join(TESTS, "notifier", "test_notifier.py")]),
+        run("API routes match API Gateway", [sys.executable, os.path.join(TESTS, "test_routes.py")]),
     ]
 
     node = shutil.which("node")

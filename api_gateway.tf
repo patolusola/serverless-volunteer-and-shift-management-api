@@ -53,6 +53,11 @@ locals {
     "GET /timesheets",
     "POST /timesheets/adjust",
     "POST /timesheets/approve",
+    "GET /leave",
+    "POST /leave",
+    "POST /leave/review",
+    "POST /leave/cancel",
+    "GET /leave/balance",
   ]
 }
 
