@@ -35,6 +35,24 @@
                 <div id="clockList" class="clock-list"></div>
             </div>
 
+            <!-- weekly rota - everyone (staff see their own row) -->
+            <div id="rotaCard" class="card">
+                <h2 id="rotaTitle">Weekly Rota</h2>
+                <div class="rota-toolbar">
+                    <button class="btn-inline btn-secondary" onclick="moveRotaWeek(-1)" title="Previous week">&#9664;</button>
+                    <button class="btn-inline btn-secondary" onclick="moveRotaWeek(0)">This week</button>
+                    <button class="btn-inline btn-secondary" onclick="moveRotaWeek(1)" title="Next week">&#9654;</button>
+                    <span id="rotaWeekLabel" class="rota-week"></span>
+                    <label id="rotaLocationWrap" class="rota-location">Location <select id="rotaLocation" onchange="renderRota()"></select></label>
+                </div>
+                <p id="rotaHint" class="hint"></p>
+                <div id="rotaStatus" class="status"></div>
+                <div id="rotaPanel" class="adjust-panel hidden"></div>
+                <div class="rota-scroll">
+                    <div id="rotaGrid" class="rota-grid"></div>
+                </div>
+            </div>
+
             <!-- pending approvals - admins and managers -->
             <div id="pendingCard" class="card hidden">
                 <h2>Pending Approvals <span id="pendingTotal" class="count">0</span></h2>

@@ -97,6 +97,14 @@ def decide(event_name, old, new):
     shift = describe_shift(new)
     status = status_of(new)
 
+    if event_name == "INSERT" and new.get("ReassignedFrom"):
+        # A manager moved this shift from someone else to this person
+        return [
+            ("staff", "You've been scheduled for a shift", f"You've been scheduled for a {shift}."),
+            ("previous", "Your shift has been reassigned",
+             f"Your {shift} has been given to someone else. You no longer need to work it."),
+        ]
+
     if event_name == "INSERT":
         if not new.get("UpdatedAt"):
             # A brand-new shift
@@ -253,6 +261,8 @@ def process_record(record):
     for audience, subject, message in decide(event_name, old, new):
         if audience == "staff":
             recipients = staff_email(org_id, new.get("StaffId"))
+        elif audience == "previous":
+            recipients = staff_email(org_id, new.get("ReassignedFrom"))
         else:
             # A shift has one location; a leave request covers all of the person's locations
             location_ids = new.get("LocationIds") or ([new["LocationId"]] if new.get("LocationId") else [])

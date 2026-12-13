@@ -1121,28 +1121,47 @@ def update_shift(caller, body, query):
     old_start, old_end, _ = item_times(item)
     new_start, new_end = resolve_times(body, {**item, "StartTime": old_start, "EndTime": old_end})
 
+    # Reassigning to someone else (e.g. dragging a shift to another row on the rota)
+    staff_id = item["StaffId"]
+    target = None
+    if body.get("new_staff_id") and clean_staff_id(body["new_staff_id"]) != item["StaffId"]:
+        staff_id = clean_staff_id(body["new_staff_id"])
+        if authority not in ("admin", "manager"):
+            raise ApiError(403, "Only managers and admins can give a shift to someone else.")
+        if status != "APPROVED":
+            raise ApiError(400, "Only approved shifts can be given to someone else. Approve or reject the request first.")
+        if staff_id == caller.staff_id and not caller.is_admin:
+            raise ApiError(403, "You can't assign a shift to yourself. Request it instead.")
+        target = get_profile(caller.org_id, staff_id)
+        if not target or (caller.is_manager and target.get("Role") == "ADMIN"):
+            raise ApiError(404, f"Staff ID '{staff_id}' not found.")
+        if target.get("IsActive") is False:
+            raise ApiError(400, f"Staff {staff_id} is deactivated.")
+        target.setdefault("StaffId", staff_id)
+
     new_location_id = item.get("LocationId")
     new_location_name = item.get("LocationName", "")
-    if body.get("location_id") and str(body["location_id"]).strip().lower() != (item.get("LocationId") or ""):
-        profile = get_profile(caller.org_id, item["StaffId"]) or {"StaffId": item["StaffId"]}
-        profile.setdefault("StaffId", item["StaffId"])
+    requested_location = str(body.get("location_id") or "").strip().lower()
+    if target or (requested_location and requested_location != (item.get("LocationId") or "")):
+        profile = target or get_profile(caller.org_id, item["StaffId"]) or {"StaffId": item["StaffId"]}
+        profile.setdefault("StaffId", staff_id)
         new_location_id, new_location_name = resolve_shift_location(
-            caller, profile, body["location_id"], get_locations(caller.org_id)
+            caller, profile, requested_location or item.get("LocationId"), get_locations(caller.org_id)
         )
 
-    if (new_date, new_start, new_end, new_location_id) == (
-        item["Date"], old_start, old_end, item.get("LocationId")
+    if (new_date, new_start, new_end, new_location_id, staff_id) == (
+        item["Date"], old_start, old_end, item.get("LocationId"), item["StaffId"]
     ):
         raise ApiError(400, "Nothing to change.")
 
     locations = get_locations(caller.org_id)
     tz_name = location_timezone(locations.get(new_location_id)) if new_location_id else (item.get("Timezone") or DEFAULT_TIMEZONE)
     start_at, end_at = shift_window(new_date, new_start, new_end, tz_name)
-    other = find_overlapping_shift(caller.org_id, item["StaffId"], start_at, end_at, locations, exclude_shift_id=item["ShiftId"])
+    other = find_overlapping_shift(caller.org_id, staff_id, start_at, end_at, locations, exclude_shift_id=item["ShiftId"])
     if other:
-        raise overlap_error(item["StaffId"], other, locations)
-    if new_date != item["Date"]:
-        check_not_on_leave(caller.org_id, item["StaffId"], new_date)
+        raise overlap_error(staff_id, other, locations)
+    if new_date != item["Date"] or target:
+        check_not_on_leave(caller.org_id, staff_id, new_date)
 
     changes = {
         "StartTime": new_start, "EndTime": new_end, "Timezone": tz_name,
@@ -1153,19 +1172,28 @@ def update_shift(caller, body, query):
     if new_location_id:
         changes.update({"LocationId": new_location_id, "LocationName": new_location_name})
 
-    if new_date == item["Date"]:
+    if new_date == item["Date"] and not target:
         conditional_update(item, changes)
     else:
-        # The date is part of the key, so moving a shift to another day means
+        # The date and person are part of the key, so moving a shift means
         # writing a new item and deleting the old one - in one transaction, so
         # we never end up with both or neither.
         new_item = {
             **item,
-            **shift_key(caller.org_id, item["StaffId"], new_date, item["ShiftId"]),
-            "GSI1SK": f"{new_date}#{item['StaffId']}#{item['ShiftId']}",
+            **shift_key(caller.org_id, staff_id, new_date, item["ShiftId"]),
+            "GSI1SK": f"{new_date}#{staff_id}#{item['ShiftId']}",
             "Date": new_date,
             **changes,
         }
+        new_item.pop("ReassignedFrom", None)
+        if target:
+            new_item.update({
+                "StaffId": staff_id,
+                "FullName": target.get("FullName", ""),
+                "JobTitle": target.get("JobTitle", ""),
+                "ReassignedFrom": item["StaffId"],   # so the previous person is told
+                "ReviewedBy": caller.staff_id,
+            })
         try:
             ddb_client.transact_write_items(TransactItems=[
                 {"Put": {
@@ -1186,6 +1214,8 @@ def update_shift(caller, body, query):
                 raise ApiError(409, "This shift was changed by someone else. Refresh and try again.")
             raise
 
+    if target:
+        return response(200, {"message": f"Shift given to {target.get('FullName')} ({staff_id}).", "date": new_date, "staff_id": staff_id})
     return response(200, {"message": "Shift updated.", "date": new_date})
 
 

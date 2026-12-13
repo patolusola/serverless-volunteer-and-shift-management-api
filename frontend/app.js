@@ -193,6 +193,7 @@ function showDashboard(user) {
     renderBalance();
     el('tsLocationWrap').classList.toggle('hidden', !isReviewer());
     setDefaultTimesheetRange();
+    setupRota();
 
     fillLocationControls();
     loadDashboardData();
@@ -223,6 +224,11 @@ function fillLocationControls() {
     })]));
 
     updateShiftLength();
+    // Rota location: managers/staff pick one of theirs; admins can also see all
+    const rotaSel = el('rotaLocation');
+    const rotaChosen = rotaSel.value;
+    rotaSel.replaceChildren(...(isAdmin() ? [new Option('All locations', '')] : []), ...locs.map(l => new Option(l.name, l.location_id)));
+    if ([...rotaSel.options].some(o => o.value === rotaChosen)) rotaSel.value = rotaChosen;
     for (const id of ['shiftsLocationFilter', 'tsLocation']) {
         const filter = el(id);
         const chosen = filter.value;
@@ -691,6 +697,8 @@ function renderPending() {
 async function loadRoster() {
     try {
         const { volunteers = [] } = await api('/volunteers');
+        rosterRows = volunteers;
+        renderRota();
         if (volunteers.length === 0) return setEmptyMessage('staffTableBody', 8, 'No staff registered.');
         el('staffTableBody').replaceChildren(...volunteers.map(v => {
             const isMe = v.staff_id === currentUser.staff_id;
@@ -727,6 +735,7 @@ async function loadDashboardData() {
         const { shifts = [] } = await api('/shifts');
         allShifts = shifts;
         renderClockCard();
+        loadRotaLeave();
         if (isReviewer()) renderPending();
         renderShifts();
     } catch (err) {
@@ -1422,3 +1431,267 @@ document.addEventListener('input', e => {
 document.addEventListener('change', e => {
     if (e.target && ['leaveStart', 'leaveEnd', 'leaveHalf'].includes(e.target.id)) updateLeaveLength();
 });
+
+// ------------------------------------------------------------------ weekly rota
+let rotaWeekStart = null;   // Monday of the week shown (local date)
+let rosterRows = [];        // staff list (admins/managers)
+let rotaLeave = [];         // leave overlapping the week shown
+
+function mondayOf(d) {
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate() - ((d.getDay() + 6) % 7));
+}
+
+function rotaDays() {
+    return [...Array(7)].map((_, i) => {
+        const d = new Date(rotaWeekStart.getFullYear(), rotaWeekStart.getMonth(), rotaWeekStart.getDate() + i);
+        return localDateString(d);
+    });
+}
+
+function setupRota() {
+    rotaWeekStart = rotaWeekStart || mondayOf(new Date());
+    el('rotaTitle').textContent = isReviewer() ? 'Weekly Rota' : 'My Week';
+    el('rotaLocationWrap').classList.toggle('hidden', !isReviewer() && currentUser.locations.length < 2);
+    el('rotaHint').textContent = isReviewer()
+        ? 'Click an empty cell to add a shift, click a shift to change it. Drag a shift to move it to another day or person (hold Ctrl or ⌥ while dropping to copy it).'
+        : 'Your shifts and leave this week.';
+}
+
+function moveRotaWeek(step) {
+    rotaWeekStart = step === 0 ? mondayOf(new Date())
+        : new Date(rotaWeekStart.getFullYear(), rotaWeekStart.getMonth(), rotaWeekStart.getDate() + 7 * step);
+    closeRotaPanel();
+    loadRotaLeave();
+}
+
+async function loadRotaLeave() {
+    const days = rotaDays();
+    try {
+        const { leave = [] } = await api(`/leave?${new URLSearchParams({ from: days[0], to: days[6] })}`);
+        rotaLeave = leave.filter(l => ['APPROVED', 'PENDING'].includes(l.status));
+    } catch (err) {
+        rotaLeave = [];
+    }
+    renderRota();
+}
+
+function rotaPeople(locationId, weekShifts) {
+    // Staff (not admins without a location) at the chosen location, plus anyone with a shift there this week
+    if (!isReviewer()) return [{ staff_id: currentUser.staff_id, full_name: currentUser.full_name, job_title: '' }];
+    const withShift = new Set(weekShifts.map(s => s.staff_id));
+    const people = rosterRows.filter(v =>
+        (v.is_active !== false && (locationId ? v.location_ids.includes(locationId) : v.location_ids.length > 0)) ||
+        withShift.has(v.staff_id));
+    return people.sort((a, b) => a.full_name.localeCompare(b.full_name));
+}
+
+function canDragShift(s) {
+    return canReview(s) && !s.clock_in && ['APPROVED', 'PENDING'].includes(s.status);
+}
+
+function renderRota() {
+    if (!currentUser || !rotaWeekStart) return;
+    const days = rotaDays();
+    const locationId = el('rotaLocation').value;
+    const today = localDateString();
+    const first = new Date(`${days[0]}T12:00:00Z`), last = new Date(`${days[6]}T12:00:00Z`);
+    el('rotaWeekLabel').textContent = `${first.toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' })} – ` +
+        last.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+
+    const weekShifts = allShifts.filter(s => days.includes(s.date) && ['APPROVED', 'PENDING'].includes(s.status) &&
+        (!locationId || s.location_id === locationId) && (isReviewer() || s.staff_id === currentUser.staff_id));
+    const people = rotaPeople(locationId, weekShifts);
+    const grid = el('rotaGrid');
+    const cells = [];
+    const div = (cls, text) => { const d = document.createElement('div'); d.className = cls; if (text !== undefined) d.textContent = text; return d; };
+
+    cells.push(div('rota-head', 'Staff'));
+    for (const day of days) {
+        const d = new Date(`${day}T12:00:00Z`);
+        cells.push(div(`rota-head${day === today ? ' today' : ''}`, d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' })));
+    }
+
+    const dayTotals = days.map(() => 0);
+    if (people.length === 0) {
+        const empty = div('rota-name', isAdmin() ? 'No staff at this location yet.' : 'No staff to show.');
+        empty.style.gridColumn = '1 / -1';
+        cells.push(empty);
+    }
+    for (const person of people) {
+        const mine = weekShifts.filter(s => s.staff_id === person.staff_id);
+        const hours = mine.reduce((t, s) => t + Number(s.hours), 0);
+        const name = div('rota-name');
+        name.append(withSub(person.full_name, `${person.staff_id} · ${Math.round(hours * 10) / 10}h`));
+        cells.push(name);
+
+        days.forEach((day, i) => {
+            const cell = div(`rota-cell${day === today ? ' today' : ''}`);
+            cell.dataset.staffId = person.staff_id;
+            cell.dataset.date = day;
+            for (const l of rotaLeave.filter(l => l.staff_id === person.staff_id && l.start_date <= day && day <= l.end_date)) {
+                const chip = div(`chip chip-leave${l.status === 'PENDING' ? ' pending' : ''}`);
+                chip.append(l.leave_type_name + (l.half_day ? ' (½)' : ''));
+                if (l.status === 'PENDING') chip.append(Object.assign(document.createElement('small'), { textContent: 'requested' }));
+                cell.append(chip);
+            }
+            for (const s of mine.filter(s => s.date === day).sort((a, b) => a.start_at.localeCompare(b.start_at))) {
+                dayTotals[i] += Number(s.hours);
+                const chip = div(`chip chip-${s.status.toLowerCase()}`);
+                chip.dataset.shiftId = s.shift_id;
+                chip.append(shiftTimes(s).replace(' (overnight)', ' ↷'));
+                const sub = [!locationId && s.location_name, s.status === 'PENDING' && 'pending',
+                             s.timesheet_status === 'IN_PROGRESS' && 'clocked in',
+                             ['SUBMITTED', 'APPROVED'].includes(s.timesheet_status) && 'worked'].filter(Boolean).join(' · ');
+                if (sub) chip.append(Object.assign(document.createElement('small'), { textContent: sub }));
+                chip.title = `${s.full_name}: ${shiftTimes(s)}${s.location_name ? ` at ${s.location_name}` : ''} (${s.status.toLowerCase()})`;
+                if (canDragShift(s)) {
+                    chip.draggable = true;
+                    chip.addEventListener('dragstart', e => {
+                        e.dataTransfer.setData('text/plain', s.shift_id);
+                        e.dataTransfer.effectAllowed = 'copyMove';
+                    });
+                }
+                chip.addEventListener('click', e => { e.stopPropagation(); openRotaShift(s); });
+                cell.append(chip);
+            }
+            if (isReviewer()) {
+                cell.classList.add('can-add');
+                cell.addEventListener('click', () => openRotaAdd(person, day));
+                cell.addEventListener('dragover', e => { e.preventDefault(); cell.classList.add('drop-target'); });
+                cell.addEventListener('dragleave', () => cell.classList.remove('drop-target'));
+                cell.addEventListener('drop', e => {
+                    e.preventDefault();
+                    cell.classList.remove('drop-target');
+                    const s = allShifts.find(x => x.shift_id === e.dataTransfer.getData('text/plain'));
+                    if (s) dropShift(s, person, day, e.ctrlKey || e.altKey || e.metaKey);
+                });
+            }
+            cells.push(cell);
+        });
+    }
+
+    cells.push(div('rota-foot', 'Total hours'));
+    for (const t of dayTotals) cells.push(div('rota-foot', t ? `${Math.round(t * 10) / 10}h` : ''));
+    grid.replaceChildren(...cells);
+}
+
+async function rotaCall(path, body, okMessage) {
+    setStatus('rotaStatus', 'Saving...', 'loading');
+    try {
+        const result = await api(path, { method: 'POST', body: JSON.stringify(body) });
+        setStatus('rotaStatus', okMessage || result.message, 'success');
+        closeRotaPanel();
+        loadDashboardData();
+        return true;
+    } catch (err) {
+        setStatus('rotaStatus', err.message, 'error');
+        return false;
+    }
+}
+
+function dropShift(s, person, day, copy) {
+    if (!copy && s.staff_id === person.staff_id && s.date === day) return;
+    if (copy) {
+        return rotaCall('/shifts/log', { staff_id: person.staff_id, date: day, start_time: s.start_time, end_time: s.end_time, location_id: s.location_id },
+            `Copied ${shiftTimes(s)} to ${person.full_name} on ${day}.`);
+    }
+    const body = { ...shiftRef(s), new_date: day };
+    if (person.staff_id !== s.staff_id) body.new_staff_id = person.staff_id;
+    return rotaCall('/shifts/update', body,
+        person.staff_id !== s.staff_id ? `Moved ${shiftTimes(s)} to ${person.full_name} on ${day}.` : `Moved ${shiftTimes(s)} to ${day}.`);
+}
+
+function closeRotaPanel() {
+    el('rotaPanel').classList.add('hidden');
+    el('rotaPanel').replaceChildren();
+    document.querySelectorAll('.chip.selected').forEach(c => c.classList.remove('selected'));
+}
+
+function panelHeading(text) {
+    const h = document.createElement('h3');
+    h.textContent = text;
+    return h;
+}
+
+function timeInputs(start, end) {
+    const row = document.createElement('div');
+    row.className = 'filter-row';
+    const mk = (label, id, value) => {
+        const l = document.createElement('label');
+        const i = document.createElement('input');
+        i.type = 'time'; i.id = id; i.value = value;
+        l.append(label, i);
+        return l;
+    };
+    row.append(mk('Start', 'rotaStart', start), mk('End', 'rotaEnd', end));
+    return row;
+}
+
+function openRotaAdd(person, day) {
+    closeRotaPanel();
+    const panel = el('rotaPanel');
+    const dayText = new Date(`${day}T12:00:00Z`).toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' });
+    panel.append(panelHeading(`Add shift: ${person.full_name}, ${dayText}`));
+    const row = timeInputs('09:00', '17:00');
+    // Location: the rota's location, or (on "All locations") one of the person's
+    const chosen = el('rotaLocation').value;
+    const options = chosen ? currentUser.locations.filter(l => l.location_id === chosen)
+        : currentUser.locations.filter(l => (person.location_ids || []).includes(l.location_id));
+    const locLabel = document.createElement('label');
+    const locSel = document.createElement('select');
+    locSel.id = 'rotaAddLocation';
+    locSel.append(...options.map(l => new Option(l.name, l.location_id)));
+    locLabel.append('Location', locSel);
+    row.append(locLabel);
+    panel.append(row);
+    const actions = document.createElement('div');
+    actions.className = 'rota-panel-actions';
+    actions.append(
+        actionButton('Add shift', '#22c55e', () => rotaCall('/shifts/log', {
+            staff_id: person.staff_id, date: day, start_time: el('rotaStart').value, end_time: el('rotaEnd').value,
+            location_id: locSel.value || undefined,
+        })),
+        actionButton('Close', '#555', closeRotaPanel),
+    );
+    panel.append(actions);
+    panel.classList.remove('hidden');
+    el('rotaStart').focus();
+}
+
+function openRotaShift(s) {
+    closeRotaPanel();
+    document.querySelector(`.chip[data-shift-id="${s.shift_id}"]`)?.classList.add('selected');
+    const panel = el('rotaPanel');
+    const dayText = new Date(`${s.date}T12:00:00Z`).toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' });
+    panel.append(panelHeading(`${s.full_name}, ${dayText}${s.location_name ? ` · ${s.location_name}` : ''}`));
+    const info = document.createElement('p');
+    info.className = 'hint';
+    info.textContent = `${shiftTimes(s)} (${s.hours}h) · ${s.status.toLowerCase()}` +
+        (s.clock_in ? ` · clocked in ${timeOf(s.clock_in, s.timezone)}${s.clock_out ? `, out ${timeOf(s.clock_out, s.timezone)}` : ''}` : '');
+    panel.append(info);
+    const actions = document.createElement('div');
+    actions.className = 'rota-panel-actions';
+    if (canDragShift(s)) {
+        panel.append(timeInputs(s.start_time, s.end_time));
+        actions.append(actionButton('Save times', '#3b82f6', () => rotaCall('/shifts/update',
+            { ...shiftRef(s), start_time: el('rotaStart').value, end_time: el('rotaEnd').value })));
+        if (s.status === 'PENDING') {
+            actions.append(
+                actionButton('Approve', '#22c55e', () => rotaCall('/shifts/review', { ...shiftRef(s), decision: 'APPROVE' })),
+                actionButton('Reject', '#ef4444', () => {
+                    const reason = prompt(`Reason for rejecting ${s.full_name}'s shift (they will see this):`);
+                    if (reason !== null) rotaCall('/shifts/review', { ...shiftRef(s), decision: 'REJECT', reason });
+                }),
+            );
+        }
+        actions.append(actionButton('Cancel shift', '#ef4444', () => {
+            const reason = prompt(`Cancel ${s.full_name}'s shift on ${s.date}, ${shiftTimes(s)}? Optional reason (they will see this):`);
+            if (reason !== null) rotaCall('/shifts/cancel', { ...shiftRef(s), reason });
+        }));
+    } else if (s.clock_in && canReview(s)) {
+        info.textContent += ' · already started: use Correct on the timesheet to change times';
+    }
+    actions.append(actionButton('Close', '#555', closeRotaPanel));
+    panel.append(actions);
+    panel.classList.remove('hidden');
+}

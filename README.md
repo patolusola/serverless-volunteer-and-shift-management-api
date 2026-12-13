@@ -69,7 +69,7 @@ All routes require `Authorization: Bearer <id_token>`.
 | GET | `/shifts` | staff: own / manager: their locations / admin: all | Filters: `?staff_id=`, `?location_id=`, `?status=PENDING` |
 | POST | `/shifts/log` | staff: self / manager, admin: others too | `date` (YYYY-MM-DD), `start_time`, `end_time` (HH:MM, site-local), `location_id` |
 | POST | `/shifts/review` | admin, location manager | `staff_id`, `date`, `shift_id`, `decision` (`APPROVE`/`REJECT`), `reason` |
-| POST | `/shifts/update` | staff: own pending / admin: any active | `staff_id`, `date`, `shift_id` + any of `new_date`, `start_time`, `end_time`, `location_id` |
+| POST | `/shifts/update` | staff: own pending / admin, manager: any active | `staff_id`, `date`, `shift_id` + any of `new_date`, `start_time`, `end_time`, `location_id`, `new_staff_id` (reassign an approved shift; managers/admins) |
 | POST | `/shifts/cancel` | staff: own pending / admin: any active | `staff_id`, `date`, `shift_id`, optional `reason` |
 
 | POST | `/shifts/clock` | own shifts only | `date`, `shift_id`, `action` (`IN`, `BREAK_START`, `BREAK_END`, `OUT`), `position` (`{latitude, longitude, accuracy}`, needed at geofenced sites) |
@@ -97,6 +97,14 @@ staff logs ──► PENDING ──► admin approves ──► APPROVED
 - A person can't have two active (pending/approved) shifts of the same type on the same day.
 - Every change is written with a condition on the status that was read, so two admins acting at once can't overwrite each other.
 - Approvals, rejections, edits and cancellations record who did it and when.
+
+## Weekly rota
+
+- A grid of staff × days (Monday–Sunday) per location, with week navigation, hours per person and daily totals. Admins can also view all locations at once.
+- Shifts show as coloured blocks (approved green, pending gold); approved and requested leave show in grey.
+- Managers and admins: click an empty cell to add a shift; click a shift to change its times, approve/reject it, or cancel it; **drag** a shift to another day or person to move it, or hold Ctrl/⌥ while dropping to copy it. All the usual rules apply (location assignment, overlaps, leave, started shifts are locked).
+- Reassigning to another person moves the shift in one DynamoDB transaction; both people are emailed.
+- Staff see a read-only "My Week" with just their own shifts and leave.
 
 ## Shift times & timezones
 
@@ -226,4 +234,10 @@ python3 tests/run_tests.py --ui     # ...plus the browser tests
 - [x] Clock in/out with breaks, timesheets, corrections, approval, CSV export
 - [x] Geofenced clock-in (distance-only storage)
 - [x] Leave requests, approval, shift blocking, holiday allowance and balances
+- [x] Weekly rota grid with drag-and-drop (move, copy, reassign)
+- [ ] Repeating shifts and copy week
+- [ ] Draft and publish schedules
+- [ ] Staff availability
+- [ ] Open shifts
+- [ ] Shift swaps
 - [ ] UK compliance rules engine (Working Time Regulations, Employment Rights Act 2025)
