@@ -15,6 +15,11 @@ Timesheets
 * Admins and location managers correct times (with a note) and approve
   timesheets for payroll. Managers can't approve their own.
 
+Leave
+-----
+* Staff request holiday/sick/unpaid/other leave; admins and location managers
+  approve it. Approved leave blocks shifts; holiday counts against a yearly allowance.
+
 Roles
 -----
 * ADMIN   - the whole organisation: locations, staff, every shift.
@@ -550,12 +555,23 @@ def get_me(caller, body, query):
         "role": caller.role,
         "org_id": caller.org_id,
         "locations": sorted(mine, key=lambda l: l["name"].lower()),
+        **my_holiday(caller),
     })
 
 
-def staff_to_json(item, locations):
+def my_holiday(caller):
+    """This year's holiday balance, plus next year's once any leave is booked in it."""
+    year = datetime.now(timezone.utc).year
+    leave = person_leave(caller.org_id, caller.staff_id)
+    this_year = holiday_summary(caller.profile, leave, year)
+    next_year = holiday_summary(caller.profile, leave, year + 1)
+    return {"holiday": this_year, "holiday_next_year": next_year if next_year["taken"] or next_year["pending"] else None}
+
+
+def staff_to_json(item, locations, holiday=None):
     ids = sorted(staff_locations(item))
     return {
+        "holiday": holiday,
         "staff_id": item["StaffId"],
         "full_name": item.get("FullName", ""),
         "job_title": item.get("JobTitle", ""),
@@ -577,7 +593,16 @@ def list_staff(caller, body, query):
         item for item in items
         if caller.is_admin or item["StaffId"] == caller.staff_id or can_manage_person(caller, item)
     ]
-    return response(200, {"volunteers": [staff_to_json(i, locations) for i in visible]})
+    # This year's holiday balance for everyone shown (one query for the whole org)
+    year = datetime.now(timezone.utc).year
+    leave_by_person = {}
+    for leave in query_all(IndexName="GSI1",
+                           KeyConditionExpression=Key("GSI1PK").eq(org_leave_gsi_pk(caller.org_id))
+                           & Key("GSI1SK").between(f"{year - 1}-{12 - MAX_LEAVE_DAYS // 31:02d}-01#", f"{year}-12-31#~")):
+        leave_by_person.setdefault(leave["StaffId"], []).append(leave)
+    return response(200, {"volunteers": [
+        staff_to_json(i, locations, holiday_summary(i, leave_by_person.get(i["StaffId"], []), year)) for i in visible
+    ]})
 
 
 def create_staff(caller, body, query):
@@ -676,6 +701,8 @@ def update_staff(caller, body, query):
         updates["FullName"] = full_name
     if body.get("job_title") is not None:
         updates["JobTitle"] = str(body["job_title"]).strip()[:MAX_NAME_LEN]
+    if body.get("holiday_allowance_days") is not None:
+        updates["HolidayAllowanceDays"] = parse_allowance(body["holiday_allowance_days"])
     if body.get("location_ids") is not None:
         # Keep any inactive locations the person already had; validate new ones.
         current = staff_locations(profile)
@@ -1006,6 +1033,7 @@ def log_shift(caller, body, query):
     other = find_overlapping_shift(caller.org_id, staff_id, start_at, end_at, locations)
     if other:
         raise overlap_error(staff_id, other, locations)
+    check_not_on_leave(caller.org_id, staff_id, shift_date)
 
     # Admins' shifts, and shifts a manager schedules for someone else, are
     # approved straight away. Everything else waits for review.
@@ -1113,6 +1141,8 @@ def update_shift(caller, body, query):
     other = find_overlapping_shift(caller.org_id, item["StaffId"], start_at, end_at, locations, exclude_shift_id=item["ShiftId"])
     if other:
         raise overlap_error(item["StaffId"], other, locations)
+    if new_date != item["Date"]:
+        check_not_on_leave(caller.org_id, item["StaffId"], new_date)
 
     changes = {
         "StartTime": new_start, "EndTime": new_end, "Timezone": tz_name,
@@ -1509,7 +1539,16 @@ def list_timesheets(caller, body, query):
     locations = get_locations(caller.org_id)
     rows = [shift_to_json(i, locations) for i in items]
     rows.sort(key=lambda r: (r["date"], r["full_name"].lower(), r["start_at"]))
-    return response(200, {"timesheets": rows, "from": start, "to": end})
+    # Approved leave in the period, for payroll
+    leave_query = {"from": start, "to": end, "status": "APPROVED"}
+    if query.get("staff_id"):
+        leave_query["staff_id"] = query["staff_id"]
+    leave = json.loads(list_leave(caller, {}, leave_query)["body"])["leave"]
+    if location_filter:
+        profiles = {p["StaffId"]: p for p in query_all(
+            KeyConditionExpression=Key("PK").eq(f"ORG#{caller.org_id}") & Key("SK").begins_with("STAFF#"))}
+        leave = [l for l in leave if location_filter in staff_locations(profiles.get(l["staff_id"], {}))]
+    return response(200, {"timesheets": rows, "leave": leave, "from": start, "to": end})
 
 
 def load_reviewable_timesheet(caller, body, verb):
@@ -1602,6 +1641,377 @@ def approve_timesheet(caller, body, query):
     return response(200, {"message": f"Timesheet approved for {item.get('FullName')} ({item.get('WorkedHours')} hours)."})
 
 
+# ---------------------------------------------------------------- leave
+#
+#   staff request ──► PENDING ──approve──► APPROVED      (admin, or a manager of
+#                        │                                 one of the person's locations)
+#                        ├──reject──► REJECTED (with a reason)
+#                        └──cancel──► CANCELLED
+#
+# * Leave added by an admin, or by a manager for someone else, is approved straight away.
+# * Approved leave blocks shifts on those days. Approving leave that clashes with
+#   existing shifts needs cancel_conflicting_shifts=true (the UI asks first).
+# * Holiday counts against a yearly allowance (calendar year, default 28 days -
+#   the UK statutory 5.6 weeks for a full-time worker). Days are calendar days
+#   in the range, or 0.5 for a single half day.
+
+LEAVE_TYPES = {"HOLIDAY": "Holiday", "SICK": "Sick", "UNPAID": "Unpaid leave", "OTHER": "Other leave"}
+LEAVE_STATUSES = {"PENDING", "APPROVED", "REJECTED", "CANCELLED"}
+LEAVE_ID_RE = re.compile(r"^[a-f0-9]{8,32}$")
+DEFAULT_HOLIDAY_ALLOWANCE = Decimal("28")
+MAX_LEAVE_DAYS = 92
+MAX_ALLOWANCE_DAYS = 366
+
+
+def leave_key(org_id, staff_id, start, leave_id):
+    return {"PK": staff_shifts_pk(org_id, staff_id), "SK": f"LEAVE#{start}#{leave_id}"}
+
+
+def org_leave_gsi_pk(org_id):
+    return f"ORG#{org_id}#LEAVE"
+
+
+def leave_days(start, end, half_day=False, year=None):
+    """Days of leave, optionally only those falling in `year`."""
+    first, last = date_cls.fromisoformat(start), date_cls.fromisoformat(end)
+    if year is not None:
+        first, last = max(first, date_cls(year, 1, 1)), min(last, date_cls(year, 12, 31))
+        if last < first:
+            return Decimal("0")
+    if half_day:
+        return Decimal("0.5")
+    return Decimal((last - first).days + 1)
+
+
+def holiday_allowance(profile):
+    value = (profile or {}).get("HolidayAllowanceDays")
+    return Decimal(str(value)) if value is not None else DEFAULT_HOLIDAY_ALLOWANCE
+
+
+def parse_allowance(value):
+    try:
+        days = Decimal(str(value))
+    except InvalidOperation:
+        raise ApiError(400, "Holiday allowance must be a number of days.")
+    if not days.is_finite() or days < 0 or days > MAX_ALLOWANCE_DAYS or (days * 2) % 1 != 0:
+        raise ApiError(400, f"Holiday allowance must be between 0 and {MAX_ALLOWANCE_DAYS} days, in half days.")
+    return days
+
+
+def person_leave(org_id, staff_id):
+    return query_all(
+        KeyConditionExpression=Key("PK").eq(staff_shifts_pk(org_id, staff_id)) & Key("SK").begins_with("LEAVE#")
+    )
+
+
+def holiday_summary(profile, leave_items, year):
+    """Allowance, approved ('taken'), pending and remaining holiday for a year."""
+    taken = pending = Decimal("0")
+    for item in leave_items:
+        if item.get("LeaveType") != "HOLIDAY":
+            continue
+        days = leave_days(item["StartDate"], item["EndDate"], item.get("HalfDay", False), year)
+        if item.get("Status") == "APPROVED":
+            taken += days
+        elif item.get("Status") == "PENDING":
+            pending += days
+    allowance = holiday_allowance(profile)
+    return {"year": year, "allowance": allowance, "taken": taken, "pending": pending,
+            "remaining": allowance - taken - pending}
+
+
+def leave_to_json(item):
+    return {
+        "leave_id": item["LeaveId"],
+        "staff_id": item["StaffId"],
+        "full_name": item.get("FullName", ""),
+        "leave_type": item["LeaveType"],
+        "leave_type_name": LEAVE_TYPES.get(item["LeaveType"], item["LeaveType"]),
+        "start_date": item["StartDate"],
+        "end_date": item["EndDate"],
+        "half_day": item.get("HalfDay", False),
+        "days": item.get("Days"),
+        "status": item.get("Status"),
+        "note": item.get("Note", ""),
+        "reason": item.get("RejectionReason") or item.get("CancelReason") or "",
+        "created_by": item.get("CreatedBy"),
+        "reviewed_by": item.get("ReviewedBy"),
+    }
+
+
+def approved_leave_on(org_id, staff_id, day):
+    """The person's approved leave covering `day`, if any."""
+    for item in person_leave(org_id, staff_id):
+        if item.get("Status") == "APPROVED" and item["StartDate"] <= day <= item["EndDate"]:
+            return item
+    return None
+
+
+def check_not_on_leave(org_id, staff_id, day):
+    leave = approved_leave_on(org_id, staff_id, day)
+    if leave:
+        kind = LEAVE_TYPES.get(leave["LeaveType"], "leave").lower()
+        when = leave["StartDate"] if leave["StartDate"] == leave["EndDate"] else f"{leave['StartDate']} to {leave['EndDate']}"
+        raise ApiError(409, f"{leave.get('FullName') or staff_id} is on approved {kind} on {day} ({when}).")
+
+
+def shifts_during(org_id, staff_id, start, end):
+    """Pending/approved shifts for the person starting within the leave dates."""
+    items = query_all(
+        KeyConditionExpression=Key("PK").eq(staff_shifts_pk(org_id, staff_id))
+        & Key("SK").between(f"SHIFT#{start}#", f"SHIFT#{end}#~"),
+    )
+    return [i for i in items if effective_status(i) in ACTIVE_STATUSES]
+
+
+def leave_authority(caller, profile):
+    """'admin', 'manager' (may review), 'owner', or None."""
+    if caller.is_admin:
+        return "admin"
+    if caller.is_manager and profile["StaffId"] != caller.staff_id and can_manage_person(caller, profile):
+        return "manager"
+    if profile["StaffId"] == caller.staff_id:
+        return "owner"
+    return None
+
+
+def describe_conflicts(shifts):
+    shown = []
+    for s in sorted(shifts, key=lambda i: i["SK"])[:5]:
+        start_time, end_time, _ = item_times(s)
+        shown.append(f"{s['Date']} {start_time}–{end_time}")
+    more = f" and {len(shifts) - 5} more" if len(shifts) > 5 else ""
+    return ", ".join(shown) + more
+
+
+def request_leave(caller, body, query):
+    # Staff request for themselves; admins and managers can also add leave for others.
+    if caller.is_reviewer and body.get("staff_id"):
+        staff_id = clean_staff_id(body.get("staff_id"))
+    else:
+        staff_id = caller.staff_id
+    profile = get_profile(caller.org_id, staff_id)
+    if not profile or not leave_authority(caller, {**profile, "StaffId": staff_id}):
+        raise ApiError(404, f"Staff ID '{staff_id}' not found.")
+    if profile.get("IsActive") is False:
+        raise ApiError(400, f"Staff {staff_id} is deactivated.")
+    authority = leave_authority(caller, {**profile, "StaffId": staff_id})
+
+    leave_type = str(body.get("leave_type") or "").strip().upper()
+    if leave_type not in LEAVE_TYPES:
+        raise ApiError(400, f"leave_type must be one of: {', '.join(sorted(LEAVE_TYPES))}.")
+    start = parse_date(body.get("start_date"))
+    end = parse_date(body.get("end_date") or body.get("start_date"))
+    if end < start:
+        raise ApiError(400, "The end date must be on or after the start date.")
+    half_day = body.get("half_day") is True
+    if half_day and start != end:
+        raise ApiError(400, "A half day must be a single date.")
+    days = leave_days(start, end, half_day)
+    if days > MAX_LEAVE_DAYS:
+        raise ApiError(400, f"A single leave request can be at most {MAX_LEAVE_DAYS} days. Split longer leave into several requests.")
+    note = parse_reason(body.get("note"))
+
+    existing = person_leave(caller.org_id, staff_id)
+    for item in existing:
+        if item.get("Status") in ("PENDING", "APPROVED") and item["StartDate"] <= end and start <= item["EndDate"]:
+            raise ApiError(409, f"{profile.get('FullName')} already has {LEAVE_TYPES[item['LeaveType']].lower()} "
+                                f"from {item['StartDate']} to {item['EndDate']} that overlaps these dates.")
+
+    if leave_type == "HOLIDAY":
+        for year in range(int(start[:4]), int(end[:4]) + 1):
+            summary = holiday_summary(profile, existing, year)
+            needed = leave_days(start, end, half_day, year)
+            if needed > summary["remaining"]:
+                raise ApiError(400, f"Not enough holiday left for {year}: {summary['remaining']} day(s) remaining "
+                                    f"(including pending requests), {needed} requested.")
+
+    auto_approve = authority in ("admin", "manager")
+    conflicts = shifts_during(caller.org_id, staff_id, start, end)
+    if auto_approve and conflicts:
+        raise ApiError(409, f"{profile.get('FullName')} has {len(conflicts)} shift(s) during this leave "
+                            f"({describe_conflicts(conflicts)}). Cancel them first, or add the leave as a request and approve it.")
+
+    now = now_iso()
+    leave_id = uuid.uuid4().hex[:12]
+    item = {
+        **leave_key(caller.org_id, staff_id, start, leave_id),
+        "GSI1PK": org_leave_gsi_pk(caller.org_id),
+        "GSI1SK": f"{start}#{staff_id}#{leave_id}",
+        "Type": "LEAVE",
+        "LeaveId": leave_id,
+        "OrgId": caller.org_id,
+        "StaffId": staff_id,
+        "FullName": profile.get("FullName", ""),
+        "LocationIds": sorted(staff_locations(profile)),  # who gets told about the request
+        "LeaveType": leave_type,
+        "StartDate": start,
+        "EndDate": end,
+        "HalfDay": half_day,
+        "Days": days,
+        "Note": note,
+        "Status": "APPROVED" if auto_approve else "PENDING",
+        "CreatedAt": now,
+        "CreatedBy": caller.staff_id,
+    }
+    if auto_approve:
+        item.update({"ReviewedBy": caller.staff_id, "ReviewedAt": now})
+    table.put_item(Item=item)
+
+    if auto_approve:
+        message = f"{LEAVE_TYPES[leave_type]} added and approved for {profile.get('FullName')} ({days} day(s))."
+    else:
+        message = f"{LEAVE_TYPES[leave_type]} request sent for approval ({days} day(s))."
+        if conflicts:
+            message += f" Note: you have {len(conflicts)} shift(s) in this period; they'll be cancelled if the leave is approved."
+    return response(201, {"message": message, "leave_id": leave_id, "status": item["Status"]})
+
+
+def load_target_leave(caller, body):
+    if caller.is_reviewer and body.get("staff_id"):
+        staff_id = clean_staff_id(body.get("staff_id"))
+    else:
+        staff_id = caller.staff_id
+    start = parse_date(body.get("start_date"))
+    leave_id = str(body.get("leave_id") or "").strip().lower()
+    if not LEAVE_ID_RE.match(leave_id):
+        raise ApiError(400, "leave_id is missing or invalid.")
+    item = table.get_item(Key=leave_key(caller.org_id, staff_id, start, leave_id)).get("Item")
+    profile = get_profile(caller.org_id, staff_id)
+    authority = leave_authority(caller, {**(profile or {}), "StaffId": staff_id}) if item and profile else None
+    if not item or not authority:
+        raise ApiError(404, "Leave request not found.")
+    return item, authority
+
+
+def update_leave_status(item, changes, remove_fields=()):
+    """Change a leave item only if its status hasn't changed since we read it."""
+    names = {"#s": "Status"}
+    values = {":current": item["Status"]}
+    sets = []
+    for i, (field, value) in enumerate(changes.items()):
+        names[f"#f{i}"] = field
+        values[f":v{i}"] = value
+        sets.append(f"#f{i} = :v{i}")
+    expression = "SET " + ", ".join(sets)
+    if remove_fields:
+        names.update({f"#r{j}": f for j, f in enumerate(remove_fields)})
+        expression += " REMOVE " + ", ".join(f"#r{j}" for j in range(len(remove_fields)))
+    try:
+        table.update_item(Key={"PK": item["PK"], "SK": item["SK"]}, UpdateExpression=expression,
+                          ConditionExpression="#s = :current", ExpressionAttributeNames=names,
+                          ExpressionAttributeValues=values)
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            raise ApiError(409, "This leave request was changed by someone else. Refresh and try again.")
+        raise
+
+
+def review_leave(caller, body, query):
+    require_reviewer(caller)
+    item, authority = load_target_leave(caller, body)
+    if authority == "owner":
+        raise ApiError(403, "You can't review your own leave.")
+    decision = str(body.get("decision") or "").strip().upper()
+    if decision not in ("APPROVE", "REJECT"):
+        raise ApiError(400, "decision must be APPROVE or REJECT.")
+    if item["Status"] != "PENDING":
+        raise ApiError(409, f"This leave request is already {item['Status'].lower()}.")
+    now = now_iso()
+
+    if decision == "REJECT":
+        update_leave_status(item, {"Status": "REJECTED", "ReviewedBy": caller.staff_id, "ReviewedAt": now,
+                                   "RejectionReason": parse_reason(body.get("reason")) or "No reason given"})
+        return response(200, {"message": f"Leave rejected for {item.get('FullName')}."})
+
+    conflicts = shifts_during(caller.org_id, item["StaffId"], item["StartDate"], item["EndDate"])
+    started = [s for s in conflicts if s.get("ClockInAt")]
+    if started:
+        raise ApiError(409, f"{item.get('FullName')} has already worked during this leave "
+                            f"({describe_conflicts(started)}). Change the leave dates instead.")
+    if conflicts and body.get("cancel_conflicting_shifts") is not True:
+        return response(409, {
+            "error": f"{item.get('FullName')} has {len(conflicts)} shift(s) during this leave: "
+                     f"{describe_conflicts(conflicts)}. Approve and cancel those shifts?",
+            "conflicting_shifts": len(conflicts),
+        })
+
+    # Approve first (so nobody else can act on it), then cancel the clashing shifts.
+    update_leave_status(item, {"Status": "APPROVED", "ReviewedBy": caller.staff_id, "ReviewedAt": now})
+    kind = LEAVE_TYPES[item["LeaveType"]].lower()
+    cancelled = 0
+    for shift in conflicts:
+        try:
+            conditional_update(shift, {
+                "Status": "CANCELLED", "CancelledBy": caller.staff_id, "CancelledAt": now,
+                "CancelReason": f"On approved {kind} ({item['StartDate']} to {item['EndDate']})",
+                "CancelledForLeave": True,   # the leave email covers it; no separate shift email
+            })
+            cancelled += 1
+        except ApiError:
+            pass  # already changed by someone else
+    extra = f" {cancelled} shift(s) in that period were cancelled." if cancelled else ""
+    return response(200, {"message": f"Leave approved for {item.get('FullName')}.{extra}", "cancelled_shifts": cancelled})
+
+
+def cancel_leave(caller, body, query):
+    item, authority = load_target_leave(caller, body)
+    if item["Status"] not in ("PENDING", "APPROVED"):
+        raise ApiError(409, f"This leave is already {item['Status'].lower()}.")
+    if authority == "owner" and item["Status"] == "APPROVED" and item["StartDate"] <= datetime.now(timezone.utc).date().isoformat():
+        raise ApiError(403, "This leave has already started. Ask your manager to change it.")
+    update_leave_status(item, {
+        "Status": "CANCELLED", "CancelledBy": caller.staff_id, "CancelledAt": now_iso(),
+        "CancelReason": parse_reason(body.get("reason")) or f"Cancelled by {caller.staff_id}",
+    })
+    return response(200, {"message": "Leave cancelled."})
+
+
+def list_leave(caller, body, query):
+    """Leave overlapping ?from..?to (default: this year), visible to the caller."""
+    this_year = datetime.now(timezone.utc).year
+    start = parse_date(query.get("from") or f"{this_year}-01-01")
+    end = parse_date(query.get("to") or f"{this_year}-12-31")
+    if end < start:
+        raise ApiError(400, "'to' must be on or after 'from'.")
+    status_filter = str(query.get("status") or "").strip().upper()
+    if status_filter and status_filter not in LEAVE_STATUSES:
+        raise ApiError(400, f"status must be one of: {', '.join(sorted(LEAVE_STATUSES))}.")
+
+    # Leave is at most MAX_LEAVE_DAYS long, so anything overlapping the range
+    # starts no earlier than that many days before it.
+    earliest = (date_cls.fromisoformat(start) - timedelta(days=MAX_LEAVE_DAYS)).isoformat()
+    if caller.is_reviewer and not query.get("staff_id"):
+        items = query_all(IndexName="GSI1",
+                          KeyConditionExpression=Key("GSI1PK").eq(org_leave_gsi_pk(caller.org_id))
+                          & Key("GSI1SK").between(f"{earliest}#", f"{end}#~"))
+    else:
+        staff_id = clean_staff_id(query["staff_id"]) if caller.is_reviewer else caller.staff_id
+        items = query_all(KeyConditionExpression=Key("PK").eq(staff_shifts_pk(caller.org_id, staff_id))
+                          & Key("SK").between(f"LEAVE#{earliest}#", f"LEAVE#{end}#~"))
+
+    profiles = {p["StaffId"]: p for p in query_all(
+        KeyConditionExpression=Key("PK").eq(f"ORG#{caller.org_id}") & Key("SK").begins_with("STAFF#"))}
+    visible = [
+        i for i in items
+        if i["EndDate"] >= start and (not status_filter or i["Status"] == status_filter)
+        and leave_authority(caller, profiles.get(i["StaffId"], {"StaffId": i["StaffId"], "Role": "ADMIN"}))
+    ]
+    visible.sort(key=lambda i: (i["StartDate"], i.get("FullName", "").lower()))
+    return response(200, {"leave": [leave_to_json(i) for i in visible], "from": start, "to": end})
+
+
+def leave_balance(caller, body, query):
+    staff_id = clean_staff_id(query["staff_id"]) if caller.is_reviewer and query.get("staff_id") else caller.staff_id
+    profile = get_profile(caller.org_id, staff_id)
+    if not profile or not leave_authority(caller, {**profile, "StaffId": staff_id}):
+        raise ApiError(404, f"Staff ID '{staff_id}' not found.")
+    year = int(query.get("year") or datetime.now(timezone.utc).year)
+    if not 2000 <= year <= 2100:
+        raise ApiError(400, "year looks wrong.")
+    return response(200, {"staff_id": staff_id, **holiday_summary(profile, person_leave(caller.org_id, staff_id), year)})
+
+
 ROUTES = {
     ("GET", "/me"): get_me,
     ("GET", "/locations"): list_locations,
@@ -1622,6 +2032,11 @@ ROUTES = {
     ("GET", "/timesheets"): list_timesheets,
     ("POST", "/timesheets/adjust"): adjust_timesheet,
     ("POST", "/timesheets/approve"): approve_timesheet,
+    ("GET", "/leave"): list_leave,
+    ("POST", "/leave"): request_leave,
+    ("POST", "/leave/review"): review_leave,
+    ("POST", "/leave/cancel"): cancel_leave,
+    ("GET", "/leave/balance"): leave_balance,
 }
 
 

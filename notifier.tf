@@ -124,14 +124,14 @@ resource "aws_lambda_event_source_mapping" "notifier_stream" {
   bisect_batch_on_function_error     = true
   function_response_types            = ["ReportBatchItemFailures"]
 
-  # Only wake the Lambda for shift and staff records that were created or changed
+  # Only wake the Lambda for shift, staff and leave records that were created or changed
   filter_criteria {
     filter {
       pattern = jsonencode({
         eventName = ["INSERT", "MODIFY"]
         dynamodb = {
           NewImage = {
-            Type = { S = ["SHIFT", "STAFF"] }
+            Type = { S = ["SHIFT", "STAFF", "LEAVE"] }
           }
         }
       })

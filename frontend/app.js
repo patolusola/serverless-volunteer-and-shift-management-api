@@ -132,7 +132,12 @@ async function api(path, options = {}) {
 
     let data = {};
     try { data = await res.json(); } catch { /* empty body */ }
-    if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+    if (!res.ok) {
+        const err = new Error(data.error || `Request failed (${res.status})`);
+        err.status = res.status;
+        err.data = data;
+        throw err;
+    }
     return data;
 }
 
@@ -183,6 +188,9 @@ function showDashboard(user) {
     }[user.role];
     el('rosterTitle').textContent = isAdmin() ? 'Registered Staff Roster' : 'Staff at Your Locations';
     el('timesheetsTitle').textContent = isReviewer() ? 'Timesheets' : 'My Timesheet';
+    el('leaveStaffIdWrap').classList.toggle('hidden', !isReviewer());
+    el('leaveListTitle').textContent = isReviewer() ? 'Team leave (last 30 days and coming year)' : 'My leave';
+    renderBalance();
     el('tsLocationWrap').classList.toggle('hidden', !isReviewer());
     setDefaultTimesheetRange();
 
@@ -321,6 +329,8 @@ function startStaffEdit(v) {
     el('staffRole').value = v.role;
     el('staffRole').disabled = v.staff_id === currentUser.staff_id; // can't change own role
     el('staffCreateOnly').classList.add('hidden');
+    el('staffEditOnly').classList.remove('hidden');
+    el('staffAllowance').value = v.holiday ? v.holiday.allowance : 28;
     for (const box of el('staffLocations').querySelectorAll('input')) box.checked = v.location_ids.includes(box.value);
     el('saveStaffBtn').textContent = 'Save changes';
     el('cancelStaffEditBtn').classList.remove('hidden');
@@ -335,6 +345,7 @@ function cancelStaffEdit() {
     el('staffRole').disabled = false;
     el('staffRole').value = 'STAFF';
     el('staffCreateOnly').classList.remove('hidden');
+    el('staffEditOnly').classList.add('hidden');
     for (const id of ['staffId', 'staffName', 'staffJobTitle', 'staffEmail', 'staffPassword']) el(id).value = '';
     for (const box of el('staffLocations').querySelectorAll('input')) box.checked = false;
     el('saveStaffBtn').textContent = 'Register Staff';
@@ -356,6 +367,7 @@ async function saveStaff() {
             const shown = new Set(currentUser.locations.map(l => l.location_id));
             payload.location_ids.push(...editingStaff.location_ids.filter(id => !shown.has(id)));
             if (editingStaff.staff_id === currentUser.staff_id) delete payload.role;
+            if (el('staffAllowance').value !== '') payload.holiday_allowance_days = Number(el('staffAllowance').value);
             setStatus('staffStatus', 'Saving...', 'loading');
             result = await api('/volunteers/update', { method: 'POST', body: JSON.stringify(payload) });
             cancelStaffEdit();
@@ -679,7 +691,7 @@ function renderPending() {
 async function loadRoster() {
     try {
         const { volunteers = [] } = await api('/volunteers');
-        if (volunteers.length === 0) return setEmptyMessage('staffTableBody', 7, 'No staff registered.');
+        if (volunteers.length === 0) return setEmptyMessage('staffTableBody', 8, 'No staff registered.');
         el('staffTableBody').replaceChildren(...volunteers.map(v => {
             const isMe = v.staff_id === currentUser.staff_id;
             const active = v.is_active !== false;
@@ -696,10 +708,11 @@ async function loadRoster() {
             actions.append(actionButton(v.email ? 'Change email' : 'Add email', '#555', () => setStaffEmail(v.staff_id, v.email)));
             const name = active ? v.full_name : `${v.full_name} (inactive)`;
             return makeRow([v.staff_id, name, v.job_title, v.email || '(none)', v.role,
-                            v.location_names.join(', ') || '-', actions]);
+                            v.location_names.join(', ') || '-',
+                            v.holiday ? withSub(`${fmtDays(v.holiday.remaining)} left`, `of ${fmtDays(v.holiday.allowance)}`) : '', actions]);
         }));
     } catch (err) {
-        if (err.message !== 'Not signed in') setEmptyMessage('staffTableBody', 7, err.message, true);
+        if (err.message !== 'Not signed in') setEmptyMessage('staffTableBody', 8, err.message, true);
     }
 }
 
@@ -708,6 +721,7 @@ async function loadDashboardData() {
     if (isReviewer()) loadRoster();
     if (isReviewer()) loadPendingTimesheets();
     loadTimesheets();
+    loadLeave();
 
     try {
         const { shifts = [] } = await api('/shifts');
@@ -835,6 +849,7 @@ async function clockAction(s, action) {
 
 // ------------------------------------------------------------------ timesheets
 let timesheetRows = [];
+let timesheetLeave = []; // approved leave in the timesheet period
 let adjusting = null; // the timesheet row being corrected
 
 function setDefaultTimesheetRange() {
@@ -871,6 +886,12 @@ function canReviewTimesheet(r) {
     return isAdmin() || canReview(r);
 }
 
+function renderTimesheetLeave() {
+    el('tsLeaveWrap').classList.toggle('hidden', timesheetLeave.length === 0);
+    el('tsLeaveBody').replaceChildren(...timesheetLeave.map(l =>
+        makeRow([withSub(l.full_name, l.staff_id), l.leave_type_name, leaveDates(l), fmtDays(l.days)])));
+}
+
 async function loadTimesheets() {
     const from = el('tsFrom').value;
     const to = el('tsTo').value;
@@ -878,9 +899,11 @@ async function loadTimesheets() {
     const params = new URLSearchParams({ from, to });
     if (isReviewer() && el('tsLocation').value) params.set('location_id', el('tsLocation').value);
     try {
-        const { timesheets = [] } = await api(`/timesheets?${params}`);
+        const { timesheets = [], leave = [] } = await api(`/timesheets?${params}`);
         timesheetRows = timesheets;
+        timesheetLeave = leave;
         renderTimesheets();
+        renderTimesheetLeave();
     } catch (err) {
         if (err.message !== 'Not signed in') setStatus('timesheetStatus', err.message, 'error');
     }
@@ -996,7 +1019,7 @@ async function loadPendingTimesheets() {
 }
 
 function updatePendingTotal() {
-    el('pendingTotal').textContent = Number(el('pendingCount').textContent || 0) + pendingTimesheets.length;
+    el('pendingTotal').textContent = Number(el('pendingCount').textContent || 0) + pendingTimesheets.length + pendingLeave.length;
 }
 
 async function approveTimesheet(r) {
@@ -1072,7 +1095,7 @@ function localDateTime(iso, tz) {
 }
 
 function exportTimesheetsCsv() {
-    if (timesheetRows.length === 0) return setStatus('timesheetStatus', 'Nothing to export for this period.', 'error');
+    if (timesheetRows.length === 0 && timesheetLeave.length === 0) return setStatus('timesheetStatus', 'Nothing to export for this period.', 'error');
     const header = ['Staff ID', 'Name', 'Job title', 'Date', 'Location', 'Shift', 'Scheduled start', 'Scheduled end', 'Scheduled hours',
                     'Clock in', 'Clock out', 'Break minutes', 'Worked hours', 'Difference', 'Timesheet status', 'Approved by',
                     'Corrected by', 'Correction note', 'Timezone', 'Minutes late', 'Minutes left early',
@@ -1087,6 +1110,19 @@ function exportTimesheetsCsv() {
         r.clock_in_distance_m === null || r.clock_in_distance_m === undefined ? '' : Number(r.clock_in_distance_m),
         r.clock_out_distance_m === null || r.clock_out_distance_m === undefined ? '' : Number(r.clock_out_distance_m),
     ]);
+    // One row per day of approved leave inside the period (half days count 0.5)
+    const from = el('tsFrom').value, to = el('tsTo').value;
+    for (const l of timesheetLeave) {
+        for (let d = new Date(`${l.start_date}T12:00:00Z`); d <= new Date(`${l.end_date}T12:00:00Z`); d.setUTCDate(d.getUTCDate() + 1)) {
+            const day = d.toISOString().slice(0, 10);
+            if (day < from || day > to) continue;
+            const row = new Array(header.length).fill('');
+            row[0] = l.staff_id; row[1] = l.full_name; row[3] = day;
+            row[5] = `Leave: ${l.leave_type_name}${l.half_day ? ' (half day)' : ''}`;
+            row[header.indexOf('Timesheet status')] = 'LEAVE APPROVED';
+            lines.push(row);
+        }
+    }
     const csv = [header, ...lines].map(row => row.map(csvCell).join(',')).join('\r\n');
     const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' }); // BOM so Excel reads UTF-8
     const link = document.createElement('a');
@@ -1096,7 +1132,7 @@ function exportTimesheetsCsv() {
     link.click();
     link.remove();
     URL.revokeObjectURL(link.href);
-    setStatus('timesheetStatus', `Exported ${timesheetRows.length} rows.`, 'success');
+    setStatus('timesheetStatus', `Exported ${lines.length} rows.`, 'success');
 }
 
 // ------------------------------------------------------------------ geofencing
@@ -1203,4 +1239,186 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('change', e => {
     if (e.target && e.target.id === 'shiftLocation') updateShiftLength();
+});
+
+// ------------------------------------------------------------------ leave
+let leaveRows = [];
+let pendingLeave = [];
+
+function fmtDays(n) {
+    const x = Number(n);
+    return x === 0.5 ? '½ day' : `${Math.round(x * 10) / 10} day${x === 1 ? '' : 's'}`;
+}
+
+function fmtDate(iso, withYear = true) {
+    return new Date(`${iso}T12:00:00Z`).toLocaleDateString(undefined, {
+        weekday: 'short', day: 'numeric', month: 'short', year: withYear ? 'numeric' : undefined, timeZone: 'UTC',
+    });
+}
+
+function leaveDates(l) {
+    if (l.start_date === l.end_date) return fmtDate(l.start_date) + (l.half_day ? ' (half day)' : '');
+    return `${fmtDate(l.start_date, l.start_date.slice(0, 4) !== l.end_date.slice(0, 4))} – ${fmtDate(l.end_date)}`;
+}
+
+function leaveRef(l) {
+    return { staff_id: l.staff_id, start_date: l.start_date, leave_id: l.leave_id };
+}
+
+function renderBalance() {
+    const years = [currentUser.holiday, currentUser.holiday_next_year].filter(Boolean);
+    el('holidayBalance').replaceChildren(...years.map(h => {
+        const line = document.createElement('div');
+        const strong = document.createElement('strong');
+        strong.textContent = `${fmtDays(h.remaining)} left`;
+        line.append(strong,
+            ` of holiday in ${h.year} · allowance ${fmtDays(h.allowance)} · ${fmtDays(h.taken)} taken` +
+            (Number(h.pending) ? ` · ${fmtDays(h.pending)} waiting for approval` : ''));
+        return line;
+    }));
+}
+
+function updateLeaveLength() {
+    const a = el('leaveStart').value, b = el('leaveEnd').value || a;
+    el('leaveHalf').disabled = !(a && a === b);
+    if (el('leaveHalf').disabled) el('leaveHalf').checked = false;
+    if (!a || b < a) return (el('leaveLength').textContent = '');
+    const days = el('leaveHalf').checked ? 0.5 : Math.round((Date.parse(b) - Date.parse(a)) / 86400000) + 1;
+    el('leaveLength').textContent = fmtDays(days);
+}
+
+function leaveStatusCell(l) {
+    const wrap = document.createElement('div');
+    const badge = document.createElement('span');
+    badge.className = `badge badge-${l.status.toLowerCase()}`;
+    badge.textContent = l.status.charAt(0) + l.status.slice(1).toLowerCase();
+    wrap.append(badge);
+    if (l.reason && ['REJECTED', 'CANCELLED'].includes(l.status)) {
+        const note = document.createElement('div');
+        note.className = 'reason';
+        note.textContent = l.reason;
+        wrap.append(note);
+    }
+    return wrap;
+}
+
+function canCancelLeave(l) {
+    if (!['PENDING', 'APPROVED'].includes(l.status)) return false;
+    if (isAdmin() || (currentUser.role === 'MANAGER' && l.staff_id !== currentUser.staff_id)) return true;
+    return l.staff_id === currentUser.staff_id && (l.status === 'PENDING' || l.start_date > localDateString());
+}
+
+async function loadLeave() {
+    const from = new Date(); from.setDate(from.getDate() - 30);
+    const to = new Date(); to.setDate(to.getDate() + 365);
+    try {
+        const { leave = [] } = await api(`/leave?${new URLSearchParams({ from: localDateString(from), to: localDateString(to) })}`);
+        leaveRows = leave;
+        if (leaveRows.length === 0) {
+            setEmptyMessage('leaveTableBody', 6, 'No leave in this period.');
+        } else {
+            el('leaveTableBody').replaceChildren(...leaveRows.map(l => {
+                const actions = document.createElement('div');
+                actions.className = 'actions';
+                if (canCancelLeave(l)) actions.append(actionButton('Cancel', '#ef4444', () => cancelLeave(l)));
+                return makeRow([withSub(l.full_name, l.staff_id), withSub(l.leave_type_name, l.note),
+                                leaveDates(l), fmtDays(l.days), leaveStatusCell(l), actions]);
+            }));
+        }
+        if (isReviewer()) {
+            pendingLeave = leaveRows.filter(l => l.status === 'PENDING' && l.staff_id !== currentUser.staff_id);
+            el('leavePendingCount').textContent = pendingLeave.length;
+            updatePendingTotal();
+            if (pendingLeave.length === 0) {
+                setEmptyMessage('leavePendingBody', 6, 'No leave waiting for approval.');
+            } else {
+                el('leavePendingBody').replaceChildren(...pendingLeave.map(l => {
+                    const actions = document.createElement('div');
+                    actions.className = 'actions';
+                    actions.append(
+                        actionButton('Approve', '#22c55e', () => reviewLeave(l, 'APPROVE')),
+                        actionButton('Reject', '#ef4444', () => reviewLeave(l, 'REJECT')),
+                    );
+                    return makeRow([withSub(l.full_name, l.staff_id), l.leave_type_name, leaveDates(l),
+                                    fmtDays(l.days), l.note || '', actions]);
+                }));
+            }
+        }
+    } catch (err) {
+        if (err.message !== 'Not signed in') setEmptyMessage('leaveTableBody', 6, err.message, true);
+    }
+}
+
+async function requestLeave() {
+    const payload = {
+        leave_type: el('leaveType').value,
+        start_date: el('leaveStart').value,
+        end_date: el('leaveEnd').value || el('leaveStart').value,
+        half_day: el('leaveHalf').checked,
+        note: el('leaveNote').value.trim(),
+    };
+    if (isReviewer() && el('leaveStaffId').value.trim()) payload.staff_id = el('leaveStaffId').value.trim();
+    if (!payload.start_date) return setStatus('leaveStatus', 'Choose the first day of leave.', 'error');
+    setStatus('leaveStatus', 'Sending...', 'loading');
+    try {
+        const result = await api('/leave', { method: 'POST', body: JSON.stringify(payload) });
+        setStatus('leaveStatus', result.message, 'success');
+        for (const id of ['leaveStaffId', 'leaveStart', 'leaveEnd', 'leaveNote']) el(id).value = '';
+        updateLeaveLength();
+        await refreshMe();
+        renderBalance();
+        loadDashboardData();
+    } catch (err) {
+        setStatus('leaveStatus', err.message, 'error');
+    }
+}
+
+async function reviewLeave(l, decision, cancelShifts = false) {
+    let reason = '';
+    if (decision === 'REJECT') {
+        reason = prompt(`Reason for rejecting ${l.full_name}'s ${l.leave_type_name.toLowerCase()} (${leaveDates(l)}) - they will see this:`);
+        if (reason === null) return;
+    }
+    setStatus('pendingStatus', decision === 'APPROVE' ? 'Approving...' : 'Rejecting...', 'loading');
+    try {
+        const body = { ...leaveRef(l), decision, reason };
+        if (cancelShifts) body.cancel_conflicting_shifts = true;
+        const result = await api('/leave/review', { method: 'POST', body: JSON.stringify(body) });
+        setStatus('pendingStatus', result.message, 'success');
+        loadDashboardData();
+    } catch (err) {
+        // The leave clashes with shifts: ask before cancelling them
+        if (err.status === 409 && err.data && err.data.conflicting_shifts) {
+            setStatus('pendingStatus', '', '');
+            if (confirm(err.message)) return reviewLeave(l, decision, true);
+            return;
+        }
+        setStatus('pendingStatus', err.message, 'error');
+    }
+}
+
+async function cancelLeave(l) {
+    let reason = '';
+    if (l.staff_id !== currentUser.staff_id) {
+        reason = prompt(`Cancel ${l.full_name}'s ${l.leave_type_name.toLowerCase()} (${leaveDates(l)})? Optional reason (they will see this):`);
+        if (reason === null) return;
+    } else if (!confirm(`Cancel your ${l.leave_type_name.toLowerCase()} (${leaveDates(l)})?`)) {
+        return;
+    }
+    try {
+        const result = await api('/leave/cancel', { method: 'POST', body: JSON.stringify({ ...leaveRef(l), reason }) });
+        setStatus('leaveStatus', result.message, 'success');
+        await refreshMe();
+        renderBalance();
+        loadDashboardData();
+    } catch (err) {
+        setStatus('leaveStatus', err.message, 'error');
+    }
+}
+
+document.addEventListener('input', e => {
+    if (e.target && ['leaveStart', 'leaveEnd'].includes(e.target.id)) updateLeaveLength();
+});
+document.addEventListener('change', e => {
+    if (e.target && ['leaveStart', 'leaveEnd', 'leaveHalf'].includes(e.target.id)) updateLeaveLength();
 });

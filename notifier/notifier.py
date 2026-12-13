@@ -73,7 +73,7 @@ def details_changed(old, new):
 # ---------------------------------------------------------------- decisions
 # Each notification is (audience, subject, message). audience is "staff"
 # (the person the record belongs to) or "reviewers" (active admins, plus the
-# active managers of the shift's location).
+# active managers of the shift's location, or of any of the person's locations for leave).
 
 def decide(event_name, old, new):
     record_type = new.get("Type")
@@ -86,6 +86,9 @@ def decide(event_name, old, new):
                           "Your administrator will give you a temporary password; you'll choose your own "
                           "the first time you sign in."))
         return notes
+
+    if record_type == "LEAVE":
+        return decide_leave(event_name, old, new)
 
     if record_type != "SHIFT":
         return notes
@@ -120,7 +123,7 @@ def decide(event_name, old, new):
                 reason = new.get("RejectionReason") or "No reason given"
                 notes.append(("staff", "Your shift request was not approved",
                               f"Your request for a {shift} was not approved. Reason: {reason}"))
-            elif status == "CANCELLED" and new.get("CancelledBy") != staff_id:
+            elif status == "CANCELLED" and new.get("CancelledBy") != staff_id and not new.get("CancelledForLeave"):
                 reason = new.get("CancelReason") or "No reason given"
                 notes.append(("staff", "Your shift has been cancelled",
                               f"Your {shift} has been cancelled. Reason: {reason}"))
@@ -128,6 +131,47 @@ def decide(event_name, old, new):
             notes.append(("staff", "Your shift has been changed",
                           f"An administrator changed your shift. It is now a {shift}."))
     return notes
+
+
+LEAVE_NAMES = {"HOLIDAY": "Holiday", "SICK": "Sick leave", "UNPAID": "Unpaid leave", "OTHER": "Other leave"}
+
+
+def describe_leave(item):
+    """e.g. 'Holiday, Mon 3 May – Fri 7 May 2027 (5 days)'"""
+    def fmt(d, with_year=True):
+        try:
+            return date_cls.fromisoformat(d).strftime("%a %-d %b %Y" if with_year else "%a %-d %b")
+        except ValueError:
+            return d
+    start, end = item.get("StartDate", ""), item.get("EndDate", "")
+    when = fmt(start) if start == end else f"{fmt(start, start[:4] != end[:4])} – {fmt(end)}"
+    days = item.get("Days", 0)
+    days_text = "half a day" if item.get("HalfDay") else f"{int(days) if days == int(days) else float(days):g} day{'s' if days != 1 else ''}"
+    return f"{LEAVE_NAMES.get(item.get('LeaveType'), 'Leave')}, {when} ({days_text})"
+
+
+def decide_leave(event_name, old, new):
+    staff_id, leave = new.get("StaffId"), describe_leave(new)
+    status = new.get("Status")
+    if event_name == "INSERT":
+        if status == "PENDING":
+            note = f" Note: {new['Note']}" if new.get("Note") else ""
+            return [("reviewers", f"Leave request from {new.get('FullName')}",
+                     f"{new.get('FullName')} ({staff_id}) has requested {leave}. It is waiting for your approval.{note}")]
+        if status == "APPROVED" and new.get("CreatedBy") != staff_id:
+            return [("staff", "Leave has been added for you", f"Your manager has added {leave}. It is approved.")]
+        return []
+    if event_name == "MODIFY" and old.get("Status") != status:
+        if status == "APPROVED":
+            return [("staff", "Your leave has been approved",
+                     f"Good news: your request for {leave} has been approved. Any shifts you had on those days have been cancelled.")]
+        if status == "REJECTED":
+            return [("staff", "Your leave request was not approved",
+                     f"Your request for {leave} was not approved. Reason: {new.get('RejectionReason') or 'No reason given'}")]
+        if status == "CANCELLED" and new.get("CancelledBy") != staff_id:
+            return [("staff", "Your leave has been cancelled",
+                     f"Your {leave} has been cancelled. Reason: {new.get('CancelReason') or 'No reason given'}")]
+    return []
 
 
 # ---------------------------------------------------------------- recipients
@@ -138,7 +182,7 @@ def staff_email(org_id, staff_id):
     return [profile["Email"]] if profile.get("Email") else []
 
 
-def reviewer_emails(org_id, location_id, exclude_staff_id):
+def reviewer_emails(org_id, location_ids, exclude_staff_id):
     """Active admins, plus active managers of this location - but never the
     person who made the request (e.g. a manager requesting their own shift)."""
     emails, kwargs = [], {
@@ -150,7 +194,7 @@ def reviewer_emails(org_id, location_id, exclude_staff_id):
             if item.get("IsActive") is False or not item.get("Email") or item.get("StaffId") == exclude_staff_id:
                 continue
             is_admin = item.get("Role") == "ADMIN"
-            is_site_manager = item.get("Role") == "MANAGER" and location_id in (item.get("LocationIds") or [])
+            is_site_manager = item.get("Role") == "MANAGER" and bool(set(location_ids) & set(item.get("LocationIds") or []))
             if is_admin or is_site_manager:
                 emails.append(item["Email"])
         if not result.get("LastEvaluatedKey"):
@@ -210,7 +254,9 @@ def process_record(record):
         if audience == "staff":
             recipients = staff_email(org_id, new.get("StaffId"))
         else:
-            recipients = reviewer_emails(org_id, new.get("LocationId"), new.get("StaffId"))
+            # A shift has one location; a leave request covers all of the person's locations
+            location_ids = new.get("LocationIds") or ([new["LocationId"]] if new.get("LocationId") else [])
+            recipients = reviewer_emails(org_id, location_ids, new.get("StaffId"))
         for address in sorted(set(recipients)):
             send_email(address, subject, message)
 

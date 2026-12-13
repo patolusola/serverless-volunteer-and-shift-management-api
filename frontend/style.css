@@ -175,3 +175,11 @@ select:disabled, input:disabled { opacity: 0.6; }
 .filter-row input[type="time"] { min-width: 120px; }
 .note-late { color: #f87171; font-size: 12px; margin-top: 2px; }
 .tz-select { margin: 0; min-width: 170px; }
+
+/* leave */
+.balance { background: #1a1a1a; border: 1px solid #333; border-radius: 6px; padding: 12px 14px; color: #ddd; font-size: 14px; }
+.balance strong { color: #FFD700; font-size: 18px; }
+.half-day { flex-direction: row !important; align-items: center; padding-bottom: 12px; }
+#tsLeaveWrap h3 { color: #FFD700; font-size: 16px; margin: 18px 0 8px; }
+.filter-row .half-day input { min-width: 0; width: auto; margin: 0; }
+.half-day { gap: 8px !important; color: #ddd !important; }
