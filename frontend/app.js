@@ -570,7 +570,12 @@ async function saveShift() {
             const payload = { date, start_time, end_time };
             if (locationId) payload.location_id = locationId;
             if (isReviewer() && staffId) payload.staff_id = staffId;
-            result = await api('/shifts/log', { method: 'POST', body: JSON.stringify(payload) });
+            try {
+                result = await api('/shifts/log', { method: 'POST', body: JSON.stringify(payload) });
+            } catch (err) {
+                if (!(err.status === 409 && err.data && err.data.unavailable && confirm(err.message))) throw err;
+                result = await api('/shifts/log', { method: 'POST', body: JSON.stringify({ ...payload, ignore_availability: true }) });
+            }
             el('shiftStaffId').value = '';
         }
         setStatus('shiftStatus', result.message, 'success');
@@ -736,6 +741,7 @@ async function loadDashboardData() {
     if (isReviewer()) loadPendingTimesheets();
     loadTimesheets();
     loadLeave();
+    loadAvailability();
 
     try {
         const { shifts = [] } = await api('/shifts');
@@ -1442,6 +1448,7 @@ document.addEventListener('change', e => {
 let rotaWeekStart = null;   // Monday of the week shown (local date)
 let rosterRows = [];        // staff list (admins/managers)
 let rotaLeave = [];         // leave overlapping the week shown
+let rotaAvailability = {};  // staff_id -> { weekly, dates } for the week shown
 
 function mondayOf(d) {
     return new Date(d.getFullYear(), d.getMonth(), d.getDate() - ((d.getDay() + 6) % 7));
@@ -1479,6 +1486,15 @@ async function loadRotaLeave() {
         rotaLeave = leave.filter(l => ['APPROVED', 'PENDING'].includes(l.status));
     } catch (err) {
         rotaLeave = [];
+    }
+    try {
+        if (isReviewer()) {
+            rotaAvailability = (await api(`/availability/team?${new URLSearchParams({ from: days[0], to: days[6] })}`)).availability;
+        } else {
+            rotaAvailability = { [currentUser.staff_id]: await api(`/availability?${new URLSearchParams({ from: days[0], to: days[6] })}`) };
+        }
+    } catch (err) {
+        rotaAvailability = {};
     }
     renderRota();
 }
@@ -1536,6 +1552,14 @@ function renderRota() {
             const cell = div(`rota-cell${day === today ? ' today' : ''}`);
             cell.dataset.staffId = person.staff_id;
             cell.dataset.date = day;
+            const avail = availabilityOn(person.staff_id, day);
+            if (avail.status !== 'AVAILABLE') {
+                const label = div(`avail-label${avail.status === 'PARTIAL' ? ' partial' : ''}`,
+                    avail.status === 'PARTIAL' ? `Avail. ${avail.from}–${avail.to}` : 'Unavailable');
+                if (avail.note) label.title = avail.note;
+                if (avail.status === 'UNAVAILABLE') cell.classList.add('unavailable');
+                cell.append(label);
+            }
             for (const l of rotaLeave.filter(l => l.staff_id === person.staff_id && l.start_date <= day && day <= l.end_date)) {
                 const chip = div(`chip chip-leave${l.status === 'PENDING' ? ' pending' : ''}`);
                 chip.append(l.leave_type_name + (l.half_day ? ' (½)' : ''));
@@ -1597,6 +1621,12 @@ async function rotaCall(path, body, okMessage) {
         loadDashboardData();
         return true;
     } catch (err) {
+        // Outside the person's availability: ask, then send again if confirmed
+        if (err.status === 409 && err.data && err.data.unavailable && !body.ignore_availability) {
+            setStatus('rotaStatus', '', '');
+            if (confirm(err.message)) return rotaCall(path, { ...body, ignore_availability: true }, okMessage);
+            return false;
+        }
         setStatus('rotaStatus', err.message, 'error');
         return false;
     }
@@ -1766,3 +1796,103 @@ async function publishRotaWeek() {
     if (!confirm(`Publish the draft shifts for ${days[0]} to ${days[6]}${where}? Staff will see them and each person gets one email with their shifts.`)) return;
     await rotaCall('/shifts/publish', { week: days[0], location_id: locSel.value || undefined });
 }
+
+// ------------------------------------------------------------------ availability
+const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+
+function availabilityOn(staffId, day) {
+    const a = rotaAvailability[staffId];
+    if (!a) return { status: 'AVAILABLE' };
+    const one = (a.dates || []).find(d => d.date === day);
+    if (one) return one;
+    return a.weekly[String((new Date(`${day}T12:00:00Z`).getUTCDay() + 6) % 7)] || { status: 'AVAILABLE' };
+}
+
+function availText(a) {
+    return a.status === 'UNAVAILABLE' ? 'Unavailable' : a.status === 'PARTIAL' ? `Available ${a.from}–${a.to}` : 'Available';
+}
+
+function statusSelect(id, value) {
+    const sel = document.createElement('select');
+    sel.id = id;
+    for (const [v, t] of [['AVAILABLE', 'Available'], ['UNAVAILABLE', 'Unavailable'], ['PARTIAL', 'Available between']]) sel.append(new Option(t, v));
+    sel.value = value;
+    return sel;
+}
+
+async function loadAvailability() {
+    try {
+        const a = await api('/availability');
+        const wrap = el('availWeekly');
+        wrap.replaceChildren();
+        WEEKDAYS.forEach((name, i) => {
+            const entry = a.weekly[String(i)] || { status: 'AVAILABLE' };
+            const day = Object.assign(document.createElement('div'), { className: 'day', textContent: name });
+            const sel = statusSelect(`availDay${i}`, entry.status);
+            const times = document.createElement('span');
+            times.className = `avail-times${entry.status === 'PARTIAL' ? '' : ' hidden'}`;
+            times.append(Object.assign(document.createElement('input'), { type: 'time', id: `availFrom${i}`, value: entry.from || '09:00' }), '–',
+                         Object.assign(document.createElement('input'), { type: 'time', id: `availTo${i}`, value: entry.to || '17:00' }));
+            sel.addEventListener('change', () => times.classList.toggle('hidden', sel.value !== 'PARTIAL'));
+            const note = Object.assign(document.createElement('input'), { type: 'text', id: `availNote${i}`, value: entry.note || '', placeholder: 'Note (optional)' });
+            wrap.append(day, sel, times, note);
+        });
+        if (!a.dates.length) return setEmptyMessage('availDatesBody', 4, 'No specific dates.');
+        el('availDatesBody').replaceChildren(...a.dates.map(d => {
+            const actions = document.createElement('div');
+            actions.className = 'actions';
+            actions.append(actionButton('Remove', '#ef4444', () => removeDateAvailability(d.date)));
+            return makeRow([fmtDate(d.date), availText(d), d.note || '', actions]);
+        }));
+    } catch (err) {
+        if (err.message !== 'Not signed in') setStatus('availStatus', err.message, 'error');
+    }
+}
+
+async function saveWeeklyAvailability() {
+    const days = {};
+    WEEKDAYS.forEach((_, i) => {
+        const status = el(`availDay${i}`).value;
+        days[String(i)] = { status, note: el(`availNote${i}`).value.trim() };
+        if (status === 'PARTIAL') Object.assign(days[String(i)], { from: el(`availFrom${i}`).value, to: el(`availTo${i}`).value });
+    });
+    setStatus('availStatus', 'Saving...', 'loading');
+    try {
+        const result = await api('/availability/weekly', { method: 'POST', body: JSON.stringify({ days }) });
+        setStatus('availStatus', result.message, 'success');
+        loadAvailability();
+        loadRotaLeave();
+    } catch (err) {
+        setStatus('availStatus', err.message, 'error');
+    }
+}
+
+async function addDateAvailability() {
+    const body = { date: el('availDate').value, status: el('availDateStatus').value, note: el('availDateNote').value.trim() };
+    if (!body.date) return setStatus('availStatus', 'Choose a date.', 'error');
+    if (body.status === 'PARTIAL') Object.assign(body, { from: el('availDateFrom').value, to: el('availDateTo').value });
+    try {
+        const result = await api('/availability/date', { method: 'POST', body: JSON.stringify(body) });
+        setStatus('availStatus', result.message, 'success');
+        el('availDate').value = ''; el('availDateNote').value = '';
+        loadAvailability();
+        loadRotaLeave();
+    } catch (err) {
+        setStatus('availStatus', err.message, 'error');
+    }
+}
+
+async function removeDateAvailability(day) {
+    try {
+        const result = await api('/availability/date/delete', { method: 'POST', body: JSON.stringify({ date: day }) });
+        setStatus('availStatus', result.message, 'success');
+        loadAvailability();
+        loadRotaLeave();
+    } catch (err) {
+        setStatus('availStatus', err.message, 'error');
+    }
+}
+
+document.addEventListener('change', e => {
+    if (e.target && e.target.id === 'availDateStatus') el('availDateTimes').classList.toggle('hidden', e.target.value !== 'PARTIAL');
+});

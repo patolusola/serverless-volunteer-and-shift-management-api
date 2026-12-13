@@ -26,6 +26,8 @@ class Table:
                 left, right = [x.strip() for x in clause.split("=")]
                 if it is None or it.get(names.get(left, left)) != values[right]: return False
         return True
+    def delete_item(self, Key, **kw):
+        self.items.pop(self._k(Key), None)
     def update_item(self, Key, UpdateExpression, ExpressionAttributeValues=None, ConditionExpression=None, ExpressionAttributeNames=None, **kw):
         names = ExpressionAttributeNames or {}; values = ExpressionAttributeValues or {}
         k = self._k(Key)

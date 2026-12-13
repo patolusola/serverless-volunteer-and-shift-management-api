@@ -225,3 +225,19 @@ select:disabled, input:disabled { opacity: 0.6; }
 #rotaPublishBtn { background: #3b82f6; color: #fff; }
 #rotaPublishBtn:hover { background: #2563eb; }
 .badge-draft { background: rgba(96, 165, 250, 0.15); color: #60a5fa; border: 1px dashed #60a5fa; margin-left: 4px; }
+
+/* availability */
+.avail-weekly { display: grid; grid-template-columns: 110px 190px 290px 1fr; gap: 8px 12px; align-items: center; margin-bottom: 4px; }
+.avail-weekly .day { color: #fff; font-weight: 600; font-size: 14px; }
+.avail-weekly select, .avail-weekly input { margin: 0; }
+.avail-times { display: flex; align-items: center; gap: 6px; color: #aaa; }
+.avail-times input[type="time"] { min-width: 0; width: 130px; margin: 0; }
+.avail-times.hidden { visibility: hidden; display: flex !important; }
+.rota-cell.unavailable { background: repeating-linear-gradient(135deg, #1a1414, #1a1414 6px, #221818 6px, #221818 12px); }
+.rota-cell.unavailable.today { background: repeating-linear-gradient(135deg, #1f1a10, #1f1a10 6px, #282010 6px, #282010 12px); }
+.avail-label { font-size: 11px; color: #fca5a5; }
+.avail-label.partial { color: #fcd34d; }
+@media (max-width: 700px) {
+    .avail-weekly { grid-template-columns: 1fr 1fr; }
+    .avail-weekly .day { grid-column: 1 / -1; margin-top: 6px; }
+}

@@ -321,6 +321,40 @@
                 </div>
             </div>
 
+            <!-- availability - everyone -->
+            <div id="availabilityCard" class="card">
+                <h2>My Availability</h2>
+                <p class="hint">Tell your manager when you can work. It's shown on the rota; scheduling you outside it needs their confirmation.</p>
+                <h3 class="sub-heading">Every week</h3>
+                <div id="availWeekly" class="avail-weekly"></div>
+                <button onclick="saveWeeklyAvailability()">Save weekly availability</button>
+                <div id="availStatus" class="status"></div>
+
+                <h3 class="sub-heading">Specific dates</h3>
+                <p class="hint">These override your weekly pattern for that day.</p>
+                <div class="filter-row">
+                    <label>Date <input type="date" id="availDate"></label>
+                    <label>Status
+                        <select id="availDateStatus">
+                            <option value="UNAVAILABLE">Unavailable</option>
+                            <option value="PARTIAL">Available between</option>
+                            <option value="AVAILABLE">Available</option>
+                        </select>
+                    </label>
+                    <label id="availDateTimes" class="hidden">Between
+                        <span class="avail-times"><input type="time" id="availDateFrom" value="09:00"> – <input type="time" id="availDateTo" value="17:00"></span>
+                    </label>
+                </div>
+                <input type="text" id="availDateNote" placeholder="Note (optional, e.g. exam)">
+                <button class="btn-secondary" onclick="addDateAvailability()">Add date</button>
+                <div class="table-wrapper">
+                    <table>
+                        <thead><tr><th>Date</th><th>Availability</th><th>Note</th><th>Actions</th></tr></thead>
+                        <tbody id="availDatesBody"><tr><td colspan="4" class="empty-msg">Loading...</td></tr></tbody>
+                    </table>
+                </div>
+            </div>
+
             <!-- leave - everyone -->
             <div id="leaveCard" class="card">
                 <h2>Leave</h2>

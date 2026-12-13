@@ -99,10 +99,11 @@ def response(status_code, body):
 
 
 class ApiError(Exception):
-    def __init__(self, status_code, message):
+    def __init__(self, status_code, message, extra=None):
         super().__init__(message)
         self.status_code = status_code
         self.message = message
+        self.extra = extra or {}   # extra fields for the response, e.g. {"unavailable": True}
 
 
 def now_iso():
@@ -1037,6 +1038,7 @@ def log_shift(caller, body, query, bulk=False):
     if other:
         raise overlap_error(staff_id, other, locations)
     check_not_on_leave(caller.org_id, staff_id, shift_date)
+    check_availability(caller, body, staff_id, shift_date, start_time, end_time, profile.get("FullName"))
 
     # Admins' shifts, and shifts a manager schedules for someone else, are
     # approved straight away. Everything else waits for review.
@@ -1173,6 +1175,8 @@ def update_shift(caller, body, query):
         raise overlap_error(staff_id, other, locations)
     if new_date != item["Date"] or target:
         check_not_on_leave(caller.org_id, staff_id, new_date)
+    if (new_date, new_start, new_end, staff_id) != (item["Date"], old_start, old_end, item["StaffId"]):
+        check_availability(caller, body, staff_id, new_date, new_start, new_end, (target or {}).get("FullName") or item.get("FullName"))
 
     changes = {
         "StartTime": new_start, "EndTime": new_end, "Timezone": tz_name,
@@ -2231,6 +2235,156 @@ def publish_week(caller, body, query):
                           "published": len(published), "people": people})
 
 
+# ---------------------------------------------------------------- availability
+#
+# Staff say when they can work: a weekly pattern (per weekday: available,
+# unavailable, or available only between two times) plus one-off dates that
+# override it. It's a preference, not a rule: scheduling someone outside it
+# needs ignore_availability=true (the UI asks "schedule anyway?"), and bulk
+# actions skip those dates.
+#
+#   Weekly pattern : PK = ORG#<org>#STAFF#<id>  SK = AVAIL#WEEKLY
+#   One-off date   : PK = ORG#<org>#STAFF#<id>  SK = AVAIL#DATE#<date>
+
+AVAIL_STATUSES = {"AVAILABLE", "UNAVAILABLE", "PARTIAL"}
+WEEKDAY_NAMES = ["Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays", "Sundays"]
+
+
+def avail_key(org_id, staff_id, suffix):
+    return {"PK": staff_shifts_pk(org_id, staff_id), "SK": f"AVAIL#{suffix}"}
+
+
+def parse_avail_entry(entry, label):
+    if not isinstance(entry, dict):
+        raise ApiError(400, f"{label}: expected an object with status (and from/to for PARTIAL).")
+    status = str(entry.get("status") or "AVAILABLE").strip().upper()
+    if status not in AVAIL_STATUSES:
+        raise ApiError(400, f"{label}: status must be AVAILABLE, UNAVAILABLE or PARTIAL.")
+    clean = {"Status": status}
+    if status == "PARTIAL":
+        start = parse_clock_time(entry.get("from"), f"{label} 'from'")
+        end = parse_clock_time(entry.get("to"), f"{label} 'to'")
+        if end <= start:
+            raise ApiError(400, f"{label}: 'to' must be later than 'from' (same day).")
+        clean.update({"From": start, "To": end})
+    note = parse_reason(entry.get("note"))
+    if note:
+        clean["Note"] = note
+    return clean
+
+
+def person_availability(org_id, staff_id):
+    items = query_all(KeyConditionExpression=Key("PK").eq(staff_shifts_pk(org_id, staff_id)) & Key("SK").begins_with("AVAIL#"))
+    weekly = next((i for i in items if i["SK"] == "AVAIL#WEEKLY"), {})
+    dates = {i["Date"]: i for i in items if i["SK"].startswith("AVAIL#DATE#")}
+    return weekly, dates
+
+
+def availability_on(weekly, dates, day):
+    """(entry, source) for a date: the one-off entry if there is one, else the weekly pattern."""
+    if day in dates:
+        return dates[day], "date"
+    entry = (weekly.get("Days") or {}).get(str(date_cls.fromisoformat(day).weekday()))
+    return (entry or {"Status": "AVAILABLE"}), "weekly"
+
+
+def availability_problem(org_id, staff_id, day, start_time, end_time, name=None):
+    """A human-readable reason if the shift is outside the person's availability, else None."""
+    weekly, dates = person_availability(org_id, staff_id)
+    entry, source = availability_on(weekly, dates, day)
+    who = name or staff_id
+    when = f"on {day}" if source == "date" else f"on {WEEKDAY_NAMES[date_cls.fromisoformat(day).weekday()]}"
+    note = f" ({entry['Note']})" if entry.get("Note") else ""
+    if entry["Status"] == "UNAVAILABLE":
+        return f"{who} is unavailable {when}{note}."
+    if entry["Status"] == "PARTIAL":
+        overnight = end_time <= start_time
+        if overnight or start_time < entry["From"] or end_time > entry["To"]:
+            return f"{who} is only available {entry['From']}–{entry['To']} {when}{note}."
+    return None
+
+
+def check_availability(caller, body, staff_id, day, start_time, end_time, name=None):
+    """Scheduling someone else outside their availability needs confirmation."""
+    if staff_id == caller.staff_id or body.get("ignore_availability") is True:
+        return
+    problem = availability_problem(caller.org_id, staff_id, day, start_time, end_time, name)
+    if problem:
+        raise ApiError(409, f"{problem} Schedule anyway?", {"unavailable": True})
+
+
+def entry_to_json(entry):
+    out = {"status": entry.get("Status", "AVAILABLE")}
+    if entry.get("From"):
+        out.update({"from": entry["From"], "to": entry["To"]})
+    if entry.get("Note"):
+        out["note"] = entry["Note"]
+    return out
+
+
+def availability_json(weekly, dates, start=None, end=None):
+    days = {str(d): entry_to_json((weekly.get("Days") or {}).get(str(d)) or {}) for d in range(7)}
+    one_off = sorted(
+        ({"date": d, **entry_to_json(e)} for d, e in dates.items() if (not start or d >= start) and (not end or d <= end)),
+        key=lambda x: x["date"])
+    return {"weekly": days, "dates": one_off}
+
+
+def get_availability(caller, body, query):
+    staff_id = clean_staff_id(query["staff_id"]) if caller.is_reviewer and query.get("staff_id") else caller.staff_id
+    if staff_id != caller.staff_id:
+        load_managed_person(caller, staff_id)
+    weekly, dates = person_availability(caller.org_id, staff_id)
+    today = datetime.now(timezone.utc).date().isoformat()
+    return response(200, {"staff_id": staff_id, **availability_json(weekly, dates, start=query.get("from") or today, end=query.get("to"))})
+
+
+def team_availability(caller, body, query):
+    """Availability of everyone the caller manages, for the dates shown on the rota."""
+    require_reviewer(caller)
+    start, end = parse_date(query.get("from")), parse_date(query.get("to"))
+    if end < start or (date_cls.fromisoformat(end) - date_cls.fromisoformat(start)).days > 31:
+        raise ApiError(400, "Choose a range of up to 31 days.")
+    people = query_all(KeyConditionExpression=Key("PK").eq(f"ORG#{caller.org_id}") & Key("SK").begins_with("STAFF#"))
+    result = {}
+    for p in people:
+        if p.get("IsActive") is False or not (caller.is_admin or can_manage_person(caller, p) or p["StaffId"] == caller.staff_id):
+            continue
+        weekly, dates = person_availability(caller.org_id, p["StaffId"])
+        if weekly or dates:
+            result[p["StaffId"]] = availability_json(weekly, dates, start, end)
+    return response(200, {"availability": result, "from": start, "to": end})
+
+
+def set_weekly_availability(caller, body, query):
+    """People set their own weekly pattern."""
+    days = body.get("days")
+    if not isinstance(days, dict) or not set(days) <= {str(d) for d in range(7)}:
+        raise ApiError(400, "days must be an object keyed by weekday 0-6 (0 = Monday).")
+    clean = {k: parse_avail_entry(v, WEEKDAY_NAMES[int(k)]) for k, v in days.items()}
+    table.put_item(Item={**avail_key(caller.org_id, caller.staff_id, "WEEKLY"), "Type": "AVAILABILITY",
+                         "OrgId": caller.org_id, "StaffId": caller.staff_id, "Days": clean,
+                         "UpdatedAt": now_iso()})
+    return response(200, {"message": "Weekly availability saved."})
+
+
+def set_date_availability(caller, body, query):
+    day = parse_date(body.get("date"))
+    if day < datetime.now(timezone.utc).date().isoformat():
+        raise ApiError(400, "That date has already passed.")
+    entry = parse_avail_entry(body, day)
+    table.put_item(Item={**avail_key(caller.org_id, caller.staff_id, f"DATE#{day}"), "Type": "AVAILABILITY",
+                         "OrgId": caller.org_id, "StaffId": caller.staff_id, "Date": day, **entry,
+                         "UpdatedAt": now_iso()})
+    return response(200, {"message": f"Availability for {day} saved."})
+
+
+def delete_date_availability(caller, body, query):
+    day = parse_date(body.get("date"))
+    table.delete_item(Key=avail_key(caller.org_id, caller.staff_id, f"DATE#{day}"))
+    return response(200, {"message": f"Removed the entry for {day}."})
+
+
 ROUTES = {
     ("GET", "/me"): get_me,
     ("GET", "/locations"): list_locations,
@@ -2259,6 +2413,11 @@ ROUTES = {
     ("POST", "/leave/review"): review_leave,
     ("POST", "/leave/cancel"): cancel_leave,
     ("GET", "/leave/balance"): leave_balance,
+    ("GET", "/availability"): get_availability,
+    ("GET", "/availability/team"): team_availability,
+    ("POST", "/availability/weekly"): set_weekly_availability,
+    ("POST", "/availability/date"): set_date_availability,
+    ("POST", "/availability/date/delete"): delete_date_availability,
 }
 
 
@@ -2281,7 +2440,7 @@ def lambda_handler(event, context):
         caller = get_caller(event)
         return handler(caller, body, query)
     except ApiError as e:
-        return response(e.status_code, {"error": e.message})
+        return response(e.status_code, {"error": e.message, **e.extra})
     except Exception as e:  # don't leak internals to the client; details go to CloudWatch
         print(f"Unhandled error on {method} {path}: {e!r}")
         return response(500, {"error": "Something went wrong. Please try again."})

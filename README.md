@@ -88,6 +88,12 @@ All routes require `Authorization: Bearer <id_token>`.
 
 | POST | `/shifts/publish` | admin, manager | `week` (any date in it), optional `location_id` → publishes the week's drafts, one email per person |
 
+| GET | `/availability` | own / reviewers for their staff | Weekly pattern + upcoming one-off dates (`?staff_id=`, `?from=`, `?to=`) |
+| GET | `/availability/team` | admin, manager | `?from=&to=` (≤ 31 days) → availability of everyone they manage |
+| POST | `/availability/weekly` | self | `days`: `{"0": {"status": "AVAILABLE"/"UNAVAILABLE"/"PARTIAL", "from", "to", "note"}, … "6": …}` |
+| POST | `/availability/date` | self | `date`, `status`, `from`, `to`, `note` (overrides the weekly pattern) |
+| POST | `/availability/date/delete` | self | `date` |
+
 ### Shift lifecycle
 
 ```
@@ -114,6 +120,13 @@ staff logs ──► PENDING ──► admin approves ──► APPROVED
 - **Copy previous week:** copies last week's approved shifts (same people, weekdays, times and locations) into the week shown.
 - **Draft mode:** with the switch on, shifts added from the rota (single, repeated, copied, Ctrl-dropped) are drafts: hidden from the person (shifts list, week, clock card, timesheets), never emailed, but they still block double-booking. **Publish week** makes them visible and sends each person one email listing their shifts. `log_shift`, `/shifts/repeat` and `/shifts/copy-week` take `draft: true` (managers/admins scheduling others only).
 - Bulk actions check every date with the normal rules; clashing dates are **skipped and listed**, not fatal. Each person gets **one summary email** (a short-lived `NOTICE` record, removed by DynamoDB TTL, that the notifier sends) instead of one per shift.
+
+## Availability
+
+- Everyone sets a **weekly pattern** (per weekday: available, unavailable, or available between two times, with an optional note) and **one-off dates** that override it.
+- The rota shades unavailable days and labels partial availability; staff see their own on "My Week".
+- It's a preference, not a rule: scheduling someone else outside it returns `409` with `unavailable: true`, and the UI asks "Schedule anyway?" before resending with `ignore_availability: true`. Repeating shifts and copy week skip those dates and list them. People's own requests are never checked.
+- Stored as `AVAIL#WEEKLY` and `AVAIL#DATE#<date>` items under the person's partition.
 
 ## Shift times & timezones
 
@@ -246,7 +259,7 @@ python3 tests/run_tests.py --ui     # ...plus the browser tests
 - [x] Weekly rota grid with drag-and-drop (move, copy, reassign)
 - [x] Repeating shifts and copy week (with one summary email per person)
 - [x] Draft and publish schedules
-- [ ] Staff availability
+- [x] Staff availability (weekly pattern + one-off dates, shown on the rota)
 - [ ] Open shifts
 - [ ] Shift swaps
 - [ ] UK compliance rules engine (Working Time Regulations, Employment Rights Act 2025)

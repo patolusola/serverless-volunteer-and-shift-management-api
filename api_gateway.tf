@@ -61,6 +61,11 @@ locals {
     "POST /leave/review",
     "POST /leave/cancel",
     "GET /leave/balance",
+    "GET /availability",
+    "GET /availability/team",
+    "POST /availability/weekly",
+    "POST /availability/date",
+    "POST /availability/date/delete",
   ]
 }
 
