@@ -86,6 +86,8 @@ All routes require `Authorization: Bearer <id_token>`.
 | POST | `/shifts/repeat` | admin, manager (for others) | `staff_id`, `start_date`, `weekdays` (0 = Mon … 6 = Sun), `weeks` (1–12), `start_time`, `end_time`, `location_id` → created + skipped |
 | POST | `/shifts/copy-week` | admin, manager | `from_week`, `to_week` (any date in each week), optional `location_id` → created + skipped |
 
+| POST | `/shifts/publish` | admin, manager | `week` (any date in it), optional `location_id` → publishes the week's drafts, one email per person |
+
 ### Shift lifecycle
 
 ```
@@ -110,6 +112,7 @@ staff logs ──► PENDING ──► admin approves ──► APPROVED
 - Staff see a read-only "My Week" with just their own shifts and leave.
 - **Repeat weekly:** when adding a shift, pick weekdays and a number of weeks (up to 12).
 - **Copy previous week:** copies last week's approved shifts (same people, weekdays, times and locations) into the week shown.
+- **Draft mode:** with the switch on, shifts added from the rota (single, repeated, copied, Ctrl-dropped) are drafts: hidden from the person (shifts list, week, clock card, timesheets), never emailed, but they still block double-booking. **Publish week** makes them visible and sends each person one email listing their shifts. `log_shift`, `/shifts/repeat` and `/shifts/copy-week` take `draft: true` (managers/admins scheduling others only).
 - Bulk actions check every date with the normal rules; clashing dates are **skipped and listed**, not fatal. Each person gets **one summary email** (a short-lived `NOTICE` record, removed by DynamoDB TTL, that the notifier sends) instead of one per shift.
 
 ## Shift times & timezones
@@ -242,7 +245,7 @@ python3 tests/run_tests.py --ui     # ...plus the browser tests
 - [x] Leave requests, approval, shift blocking, holiday allowance and balances
 - [x] Weekly rota grid with drag-and-drop (move, copy, reassign)
 - [x] Repeating shifts and copy week (with one summary email per person)
-- [ ] Draft and publish schedules
+- [x] Draft and publish schedules
 - [ ] Staff availability
 - [ ] Open shifts
 - [ ] Shift swaps

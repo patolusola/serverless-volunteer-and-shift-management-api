@@ -637,6 +637,12 @@ function statusCell(s) {
     badge.className = `badge badge-${s.status.toLowerCase()}`;
     badge.textContent = s.status.charAt(0) + s.status.slice(1).toLowerCase();
     wrap.appendChild(badge);
+    if (s.draft) {
+        const d = document.createElement('span');
+        d.className = 'badge badge-draft';
+        d.textContent = 'Draft';
+        wrap.appendChild(d);
+    }
     if (s.reason && (s.status === 'REJECTED' || s.status === 'CANCELLED')) {
         const note = document.createElement('div');
         note.className = 'reason';
@@ -1452,6 +1458,7 @@ function setupRota() {
     rotaWeekStart = rotaWeekStart || mondayOf(new Date());
     el('rotaTitle').textContent = isReviewer() ? 'Weekly Rota' : 'My Week';
     el('rotaCopyBtn').classList.toggle('hidden', !isReviewer());
+    el('rotaDraftWrap').classList.toggle('hidden', !isReviewer());
     el('rotaLocationWrap').classList.toggle('hidden', !isReviewer() && currentUser.locations.length < 2);
     el('rotaHint').textContent = isReviewer()
         ? 'Click an empty cell to add a shift, click a shift to change it. Drag a shift to move it to another day or person (hold Ctrl or ⌥ while dropping to copy it).'
@@ -1537,10 +1544,10 @@ function renderRota() {
             }
             for (const s of mine.filter(s => s.date === day).sort((a, b) => a.start_at.localeCompare(b.start_at))) {
                 dayTotals[i] += Number(s.hours);
-                const chip = div(`chip chip-${s.status.toLowerCase()}`);
+                const chip = div(`chip chip-${s.status.toLowerCase()}${s.draft ? ' chip-draft' : ''}`);
                 chip.dataset.shiftId = s.shift_id;
                 chip.append(shiftTimes(s).replace(' (overnight)', ' ↷'));
-                const sub = [!locationId && s.location_name, s.status === 'PENDING' && 'pending',
+                const sub = [!locationId && s.location_name, s.draft && 'draft', s.status === 'PENDING' && 'pending',
                              s.timesheet_status === 'IN_PROGRESS' && 'clocked in',
                              ['SUBMITTED', 'APPROVED'].includes(s.timesheet_status) && 'worked'].filter(Boolean).join(' · ');
                 if (sub) chip.append(Object.assign(document.createElement('small'), { textContent: sub }));
@@ -1571,6 +1578,11 @@ function renderRota() {
         });
     }
 
+    // Publish button: how many drafts this week (at this location)
+    const drafts = weekShifts.filter(s => s.draft && canReview(s)).length;
+    el('rotaPublishBtn').classList.toggle('hidden', !isReviewer() || drafts === 0);
+    el('rotaPublishBtn').textContent = `Publish week (${drafts} draft${drafts === 1 ? '' : 's'})`;
+
     cells.push(div('rota-foot', 'Total hours'));
     for (const t of dayTotals) cells.push(div('rota-foot', t ? `${Math.round(t * 10) / 10}h` : ''));
     grid.replaceChildren(...cells);
@@ -1593,7 +1605,7 @@ async function rotaCall(path, body, okMessage) {
 function dropShift(s, person, day, copy) {
     if (!copy && s.staff_id === person.staff_id && s.date === day) return;
     if (copy) {
-        return rotaCall('/shifts/log', { staff_id: person.staff_id, date: day, start_time: s.start_time, end_time: s.end_time, location_id: s.location_id },
+        return rotaCall('/shifts/log', { staff_id: person.staff_id, date: day, start_time: s.start_time, end_time: s.end_time, location_id: s.location_id, draft: draftMode() },
             `Copied ${shiftTimes(s)} to ${person.full_name} on ${day}.`);
     }
     const body = { ...shiftRef(s), new_date: day };
@@ -1632,7 +1644,7 @@ function openRotaAdd(person, day) {
     closeRotaPanel();
     const panel = el('rotaPanel');
     const dayText = new Date(`${day}T12:00:00Z`).toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' });
-    panel.append(panelHeading(`Add shift: ${person.full_name}, ${dayText}`));
+    panel.append(panelHeading(`${draftMode() ? 'Add draft shift' : 'Add shift'}: ${person.full_name}, ${dayText}`));
     const row = timeInputs('09:00', '17:00');
     // Location: the rota's location, or (on "All locations") one of the person's
     const chosen = el('rotaLocation').value;
@@ -1680,7 +1692,7 @@ function openRotaAdd(person, day) {
     actions.append(
         actionButton('Add shift', '#22c55e', () => {
             const base = { staff_id: person.staff_id, start_time: el('rotaStart').value, end_time: el('rotaEnd').value,
-                           location_id: locSel.value || undefined };
+                           location_id: locSel.value || undefined, draft: draftMode() };
             if (canRepeat && el('rotaRepeat').checked) {
                 const weekdays = [...document.querySelectorAll('.rota-weekday:checked')].map(c => Number(c.value));
                 if (!weekdays.length) return setStatus('rotaStatus', 'Tick at least one weekday to repeat on.', 'error');
@@ -1738,7 +1750,19 @@ async function copyPreviousWeek() {
     const prev = new Date(rotaWeekStart.getFullYear(), rotaWeekStart.getMonth(), rotaWeekStart.getDate() - 7);
     const locSel = el('rotaLocation');
     const where = locSel.value ? ` at ${locSel.options[locSel.selectedIndex].text}` : '';
-    if (!confirm(`Copy the approved shifts from the week of ${localDateString(prev)}${where} into this week (${days[0]} to ${days[6]})? ` +
+    if (!confirm(`Copy the approved shifts from the week of ${localDateString(prev)}${where} into this week (${days[0]} to ${days[6]})${draftMode() ? ' as drafts' : ''}? ` +
                  'Shifts that clash with leave or other shifts are skipped.')) return;
-    await rotaCall('/shifts/copy-week', { from_week: localDateString(prev), to_week: days[0], location_id: locSel.value || undefined });
+    await rotaCall('/shifts/copy-week', { from_week: localDateString(prev), to_week: days[0], location_id: locSel.value || undefined, draft: draftMode() });
+}
+
+function draftMode() {
+    return isReviewer() && el('rotaDraftMode').checked;
+}
+
+async function publishRotaWeek() {
+    const days = rotaDays();
+    const locSel = el('rotaLocation');
+    const where = locSel.value ? ` at ${locSel.options[locSel.selectedIndex].text}` : '';
+    if (!confirm(`Publish the draft shifts for ${days[0]} to ${days[6]}${where}? Staff will see them and each person gets one email with their shifts.`)) return;
+    await rotaCall('/shifts/publish', { week: days[0], location_id: locSel.value || undefined });
 }

@@ -217,3 +217,11 @@ select:disabled, input:disabled { opacity: 0.6; }
 .repeat-opts .checkbox { color: #ddd; }
 .repeat-opts input[type="number"] { width: 70px; min-width: 0; margin: 0 6px; }
 .rota-panel-repeat { margin-top: 10px; }
+
+/* drafts */
+.chip-draft { background: rgba(96, 165, 250, 0.12) !important; border: 1px dashed #60a5fa !important; color: #dbeafe !important; }
+.draft-toggle { color: #93c5fd; font-size: 13px; margin: 0 4px; }
+.draft-toggle input { width: auto; margin: 0 4px 0 0; }
+#rotaPublishBtn { background: #3b82f6; color: #fff; }
+#rotaPublishBtn:hover { background: #2563eb; }
+.badge-draft { background: rgba(96, 165, 250, 0.15); color: #60a5fa; border: 1px dashed #60a5fa; margin-left: 4px; }

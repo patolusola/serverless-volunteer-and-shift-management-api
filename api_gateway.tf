@@ -48,6 +48,7 @@ locals {
     "POST /shifts/log",
     "POST /shifts/repeat",
     "POST /shifts/copy-week",
+    "POST /shifts/publish",
     "POST /shifts/review",
     "POST /shifts/update",
     "POST /shifts/cancel",

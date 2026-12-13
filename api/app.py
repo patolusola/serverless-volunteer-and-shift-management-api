@@ -881,6 +881,7 @@ def shift_to_json(item, locations):
         "created_by": item.get("CreatedBy"),
         "reviewed_by": item.get("ReviewedBy"),
         "reason": item.get("RejectionReason") or item.get("CancelReason") or "",
+        "draft": bool(item.get("Draft")),
         **timesheet_fields(item),
     }
 
@@ -911,6 +912,8 @@ def shift_authority(caller, item):
         return "admin"
     if caller.is_manager and item.get("LocationId") in caller.location_ids and item.get("StaffId") != caller.staff_id:
         return "manager"
+    if item.get("Draft"):
+        return None   # unpublished: only admins and the location's managers can see it
     if item.get("StaffId") == caller.staff_id:
         return "owner"
     return None
@@ -1038,6 +1041,8 @@ def log_shift(caller, body, query, bulk=False):
     # Admins' shifts, and shifts a manager schedules for someone else, are
     # approved straight away. Everything else waits for review.
     auto_approve = caller.is_admin or (caller.is_manager and staff_id != caller.staff_id)
+    # Drafts: planned by an admin/manager, invisible to the person until published
+    draft = body.get("draft") is True and auto_approve
     status = "APPROVED" if auto_approve else "PENDING"
     now = now_iso()
     shift_id = uuid.uuid4().hex[:12]
@@ -1071,9 +1076,13 @@ def log_shift(caller, body, query, bulk=False):
         item["ReviewedAt"] = now
     if bulk:
         item["Bulk"] = True   # part of a batch: one summary email instead of one per shift
+    if draft:
+        item["Draft"] = True
     table.put_item(Item=item)
 
-    if status == "PENDING":
+    if draft:
+        message = f"Draft shift added for {profile.get('FullName')} ({staff_id}). They won't see it until you publish the week."
+    elif status == "PENDING":
         message = "Shift submitted. It will appear as approved once it has been reviewed."
     else:
         message = f"Shift added and approved for {profile.get('FullName')} ({staff_id})."
@@ -1566,6 +1575,7 @@ def list_timesheets(caller, body, query):
         i for i in items
         if shift_authority(caller, i)
         and effective_status(i) == "APPROVED"
+        and not i.get("Draft")
         and (not location_filter or i.get("LocationId") == location_filter)
     ]
     locations = get_locations(caller.org_id)
@@ -1894,8 +1904,9 @@ def request_leave(caller, body, query):
         message = f"{LEAVE_TYPES[leave_type]} added and approved for {profile.get('FullName')} ({days} day(s))."
     else:
         message = f"{LEAVE_TYPES[leave_type]} request sent for approval ({days} day(s))."
-        if conflicts:
-            message += f" Note: you have {len(conflicts)} shift(s) in this period; they'll be cancelled if the leave is approved."
+        visible = [c for c in conflicts if not c.get("Draft")]   # drafts aren't shown to staff yet
+        if visible:
+            message += f" Note: you have {len(visible)} shift(s) in this period; they'll be cancelled if the leave is approved."
     return response(201, {"message": message, "leave_id": leave_id, "status": item["Status"]})
 
 
@@ -2131,13 +2142,15 @@ def repeat_shift(caller, body, query):
     dates = [start + timedelta(days=i) for i in range(weeks * 7) if (start + timedelta(days=i)).weekday() in set(weekdays)]
     if len(dates) > MAX_BULK_SHIFTS:
         raise ApiError(400, f"That would create more than {MAX_BULK_SHIFTS} shifts.")
+    draft = body.get("draft") is True
     requests = [{"staff_id": staff_id, "date": d.isoformat(), "start_time": start_time, "end_time": end_time,
-                 "location_id": body.get("location_id")} for d in dates]
+                 "location_id": body.get("location_id"), "draft": draft} for d in dates]
     created, skipped = create_many(caller, requests)
     locations = get_locations(caller.org_id)
     for c in created:
         c["location_name"] = locations.get(c.get("location_id"), {}).get("Name", "")
-    notify_scheduled(caller.org_id, created, caller.staff_id)
+    if not draft:
+        notify_scheduled(caller.org_id, created, caller.staff_id)
     return bulk_response(created, skipped, "Repeating shift")
 
 
@@ -2166,14 +2179,56 @@ def copy_week(caller, body, query):
         start_time, end_time, _ = item_times(item)
         requests.append({"staff_id": item["StaffId"], "start_time": start_time, "end_time": end_time,
                          "date": (date_cls.fromisoformat(item["Date"]) + offset).isoformat(),
-                         "location_id": item.get("LocationId"), "location_name": item.get("LocationName", "")})
+                         "location_id": item.get("LocationId"), "location_name": item.get("LocationName", ""),
+                         "draft": body.get("draft") is True})
     if not requests:
         raise ApiError(400, f"No approved shifts to copy in the week of {source.isoformat()}.")
     if len(requests) > MAX_BULK_SHIFTS:
         raise ApiError(400, f"That week has more than {MAX_BULK_SHIFTS} shifts; copy one location at a time.")
     created, skipped = create_many(caller, requests)
-    notify_scheduled(caller.org_id, created, caller.staff_id)
+    if body.get("draft") is not True:
+        notify_scheduled(caller.org_id, created, caller.staff_id)
     return bulk_response(created, skipped, f"Copied week of {source.isoformat()}")
+
+
+def publish_week(caller, body, query):
+    """Make a week's draft shifts visible to staff, and email each person once."""
+    require_reviewer(caller)
+    d = date_cls.fromisoformat(parse_date(body.get("week")))
+    monday = d - timedelta(days=d.weekday())
+    location_filter = str(body.get("location_id") or "").strip().lower()
+    items = query_all(IndexName="GSI1",
+                      KeyConditionExpression=Key("GSI1PK").eq(org_shifts_gsi_pk(caller.org_id))
+                      & Key("GSI1SK").between(f"{monday.isoformat()}#", f"{(monday + timedelta(days=6)).isoformat()}#~"))
+    drafts = [i for i in items
+              if i.get("Draft") and effective_status(i) in ACTIVE_STATUSES
+              and shift_authority(caller, i) in ("admin", "manager")
+              and (not location_filter or i.get("LocationId") == location_filter)]
+    if not drafts:
+        raise ApiError(400, f"There are no draft shifts to publish in the week of {monday.isoformat()}.")
+
+    now = now_iso()
+    published = []
+    for item in drafts:
+        try:
+            table.update_item(
+                Key={"PK": item["PK"], "SK": item["SK"]},
+                UpdateExpression="SET PublishedAt = :t, PublishedBy = :by REMOVE #d",
+                ConditionExpression="attribute_exists(#d)",   # not already published by someone else
+                ExpressionAttributeNames={"#d": "Draft"},
+                ExpressionAttributeValues={":t": now, ":by": caller.staff_id},
+            )
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                continue
+            raise
+        start_time, end_time, _ = item_times(item)
+        published.append({"staff_id": item["StaffId"], "date": item["Date"], "start_time": start_time,
+                          "end_time": end_time, "location_name": item.get("LocationName", "")})
+    notify_scheduled(caller.org_id, published, caller.staff_id)
+    people = len({p["staff_id"] for p in published})
+    return response(200, {"message": f"Published {len(published)} shift(s); {people} person(s) notified.",
+                          "published": len(published), "people": people})
 
 
 ROUTES = {
@@ -2191,6 +2246,7 @@ ROUTES = {
     ("POST", "/shifts/log"): log_shift,
     ("POST", "/shifts/repeat"): repeat_shift,
     ("POST", "/shifts/copy-week"): copy_week,
+    ("POST", "/shifts/publish"): publish_week,
     ("POST", "/shifts/review"): review_shift,
     ("POST", "/shifts/update"): update_shift,
     ("POST", "/shifts/cancel"): cancel_shift,

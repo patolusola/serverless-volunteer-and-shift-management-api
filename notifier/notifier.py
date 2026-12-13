@@ -101,6 +101,11 @@ def decide(event_name, old, new):
     shift = describe_shift(new)
     status = status_of(new)
 
+    # Drafts are invisible to staff, so nobody is emailed about them. Publishing
+    # sends one summary per person (a NOTICE), so that change is skipped here too.
+    if new.get("Draft") or (event_name == "MODIFY" and old.get("Draft")):
+        return notes
+
     if event_name == "INSERT" and new.get("ReassignedFrom"):
         # A manager moved this shift from someone else to this person
         return [

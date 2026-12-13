@@ -44,6 +44,10 @@
                     <button class="btn-inline btn-secondary" onclick="moveRotaWeek(1)" title="Next week">&#9654;</button>
                     <span id="rotaWeekLabel" class="rota-week"></span>
                     <button id="rotaCopyBtn" class="btn-inline btn-secondary hidden" onclick="copyPreviousWeek()">Copy previous week</button>
+                    <label id="rotaDraftWrap" class="checkbox draft-toggle hidden" title="Draft shifts are hidden from staff until you publish the week">
+                        <input type="checkbox" id="rotaDraftMode" onchange="renderRota()"> Draft mode
+                    </label>
+                    <button id="rotaPublishBtn" class="btn-inline hidden" onclick="publishRotaWeek()">Publish week</button>
                     <label id="rotaLocationWrap" class="rota-location">Location <select id="rotaLocation" onchange="renderRota()"></select></label>
                 </div>
                 <p id="rotaHint" class="hint"></p>
