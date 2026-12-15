@@ -4,7 +4,7 @@ Leave: request, balance, approval that cancels a clashing shift, blocking,
 allowance, timesheet + CSV, cancelling."""
 import json, re, sys, os, datetime as dt
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _setup import FRONT, launch_browser, expect, finish, shift_now
+from _setup import FRONT, launch_browser, expect, finish, shift_now, slow_network
 import boto3, app
 from playwright.sync_api import sync_playwright
 from urllib.parse import urlparse, parse_qs
@@ -45,6 +45,7 @@ with sync_playwright() as p:
         ctx = b.new_context(viewport={"width": 1250, "height": 1400}, timezone_id="UTC", accept_downloads=True)
         ctx.route("https://app.test/**", static); ctx.route("https://api.test/**", handler)
         pg = ctx.new_page()
+        slow_network(pg)
         pg.on("dialog", lambda d: (dialogs.append(d.message), d.accept("") if d.type == "prompt" else d.accept()))
         pg.on("pageerror", lambda e: errors.append(str(e)))
         pg.add_init_script(f"sessionStorage.setItem('id_token', '{user}')")
@@ -69,7 +70,8 @@ with sync_playwright() as p:
     ada.wait_for_selector("#holidayBalance:has-text('waiting for approval')")
     year_line = next(l for l in ada.inner_text("#holidayBalance").splitlines() if f"in {D.year}" in l)
     expect("25 days left" in year_line and "3 days waiting" in year_line, f"{D.year} balance counts the pending request")
-    expect(ada.query_selector("#leaveTableBody tr:has-text('Pending'):has-text('Family wedding')") is not None, "request listed as Pending")
+    ada.wait_for_selector("#leaveTableBody tr:has-text('Pending'):has-text('Family wedding')")   # the list loads separately from the balance
+    expect(True, "request listed as Pending")
     expect(ada.is_hidden("#pendingCard") and ada.is_hidden("#leaveStaffIdWrap"), "staff can't approve or add leave for others")
 
     # Manager approves; the clashing shift is cancelled after confirming
@@ -108,7 +110,8 @@ with sync_playwright() as p:
     # Staff cancels their future leave; balance goes back
     ada.reload(); ada.wait_for_selector("#leaveTableBody tr:has-text('Approved') button:has-text('Cancel')")
     ada.click("#leaveTableBody tr:has-text('Approved') button:has-text('Cancel')"); ok(ada, "#leaveStatus", "cancelled")
-    ada.wait_for_function(f"!document.getElementById('holidayBalance').textContent.includes('waiting') && document.getElementById('holidayBalance').textContent.includes('30 days left')")
+    # wait until the balance has really refreshed: exactly one year line, showing 30 days
+    ada.wait_for_function("(document.getElementById('holidayBalance').textContent.match(/days left/g) || []).length === 1 && document.getElementById('holidayBalance').textContent.includes('30 days left')")
     expect(ada.inner_text("#holidayBalance").count("days left") == 1, "cancelling leave restores the balance (30 days, next-year line gone)")
     if os.environ.get("SCREENSHOTS"):
         mgr.reload(); mgr.wait_for_selector("#leaveTableBody tr")

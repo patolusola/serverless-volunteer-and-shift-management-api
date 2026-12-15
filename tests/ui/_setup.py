@@ -42,3 +42,23 @@ def shift_now(hours=8, tz="Europe/London"):
     start = _dt.datetime.now(ZoneInfo(tz)) - _dt.timedelta(minutes=10)
     end = start + _dt.timedelta(hours=hours)
     return {"date": start.date().isoformat(), "start_time": start.strftime("%H:%M"), "end_time": end.strftime("%H:%M")}
+
+
+# "Slow network" mode: SLOW_API=1 delays every API response in the browser by
+# 400 ms. Tests that read the page before its data has arrived then fail every
+# time instead of only on a fast machine.
+SLOW_FETCH = """
+(() => {
+    const realFetch = window.fetch;
+    window.fetch = async (...args) => {
+        const res = await realFetch(...args);
+        if (String(args[0]).startsWith('https://api.test')) await new Promise(r => setTimeout(r, 400));
+        return res;
+    };
+})();
+"""
+
+
+def slow_network(page):
+    if os.environ.get("SLOW_API"):
+        page.add_init_script(SLOW_FETCH)

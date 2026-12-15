@@ -1,7 +1,7 @@
 """Browser test - run with:  python3 tests/ui/test_ui_roles.py"""
 import json, sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _setup import FRONT, launch_browser, expect, finish, shift_now
+from _setup import FRONT, launch_browser, expect, finish, shift_now, slow_network
 import boto3, app
 from playwright.sync_api import sync_playwright
 from urllib.parse import urlparse, parse_qs
@@ -32,6 +32,7 @@ with sync_playwright() as p:
         ctx = b.new_context(viewport={"width": 1100, "height": 1400})
         ctx.route("https://app.test/**", static); ctx.route("https://api.test/**", handler)
         pg = ctx.new_page()
+        slow_network(pg)
         pg.on("dialog", lambda d: (dialogs.append(d.message), d.accept((answers or {}).get("prompt", "")) if d.type == "prompt" else d.accept()))
         pg.on("pageerror", lambda e: errors.append(str(e)))
         pg.add_init_script(f"sessionStorage.setItem('id_token', '{user}')")

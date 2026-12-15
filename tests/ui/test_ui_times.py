@@ -4,7 +4,7 @@ Shift times and timezones: a site in Amsterdam viewed from a browser in New York
 must still show Amsterdam times."""
 import json, re, sys, os, datetime as dt
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _setup import FRONT, launch_browser, expect, finish, shift_now
+from _setup import FRONT, launch_browser, expect, finish, shift_now, slow_network
 import boto3, app
 from playwright.sync_api import sync_playwright
 from urllib.parse import urlparse, parse_qs
@@ -38,6 +38,7 @@ with sync_playwright() as p:
         ctx = b.new_context(viewport={"width": 1250, "height": 1400}, timezone_id="America/New_York")
         ctx.route("https://app.test/**", static); ctx.route("https://api.test/**", handler)
         pg = ctx.new_page()
+        slow_network(pg)
         pg.on("dialog", lambda d: (dialogs.append(d.message), d.accept()))
         pg.on("pageerror", lambda e: errors.append(str(e)))
         pg.add_init_script(f"sessionStorage.setItem('id_token', '{user}')")
@@ -84,7 +85,8 @@ with sync_playwright() as p:
     ada.wait_for_selector("#clockList .clock-item:has-text('min late')")
     expect(re.search(r"\((9|10|11) min late\)", ada.inner_text("#clockList")) is not None, "clock card shows how late")
     ada.click("#clockList button:has-text('Clock out')"); ok(ada, "#clockStatus", "Clocked out")
-    ada.wait_for_selector("#timesheetsTableBody tr:has-text('min late')")
+    # wait for the clock-out to reach the timesheet (the 'late' note is there from clock-in already)
+    ada.wait_for_selector("#timesheetsTableBody tr:has-text('min late'):has-text('min early')")
     row = ada.inner_text("#timesheetsTableBody tr:has-text('min late')")
     expect("left 1" in row and "min early" in row, "timesheet shows late arrival and early leaving")
 

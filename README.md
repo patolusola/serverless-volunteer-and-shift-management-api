@@ -233,6 +233,8 @@ About 300 automated checks run on every push and pull request, and **a failed te
 | `tests/ui/` | The real frontend in headless Chromium against the real API code: each role's screens, clock in/out, CSV export, XSS, geofence refusals, laptop/phone layouts |
 | JavaScript syntax | `node --check` on every frontend script |
 
+The browser tests also run a second time in **slow-network mode** (`SLOW_API=1`, every API response delayed 400 ms), so a test that reads the page before its data has arrived fails reliably instead of only on a fast machine.
+
 No AWS account or credentials are needed: `tests/fake_aws` holds small in-memory stand-ins for the boto3 calls the app makes.
 
 Run locally:
@@ -242,6 +244,7 @@ python3 tests/run_tests.py          # backend tests + JS syntax check (no instal
 
 pip install playwright && python3 -m playwright install chromium
 python3 tests/run_tests.py --ui     # ...plus the browser tests
+SLOW_API=1 python3 tests/run_tests.py --ui   # browser tests on a simulated slow network
 ```
 
 ## Deploying

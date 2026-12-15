@@ -43,6 +43,14 @@ jobs:
       - name: Run all tests
         run: python tests/run_tests.py --ui
 
+      # Same browser tests with every API response delayed 400 ms. A test that
+      # reads the page before its data has arrived fails here every time,
+      # instead of only now and then on a fast machine.
+      - name: Run browser tests on a slow network
+        env:
+          SLOW_API: "1"
+        run: python tests/run_tests.py --ui
+
   build-and-deploy:
     name: Deploy to AWS
     needs: test # never deploys if any test failed
@@ -75,6 +83,11 @@ jobs:
         with:
           role-to-assume: arn:aws:iam::974389254009:role/github-actions-deploy-role
           aws-region: eu-west-2
+
+      # Bundle the API's Python dependencies (the timezone database) into api/
+      # so Terraform zips them into the Lambda package.
+      - name: Install Lambda dependencies
+        run: pip install --no-compile -r api/requirements.txt -t api/
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
