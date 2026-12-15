@@ -102,6 +102,14 @@
                     </table>
                 </div>
 
+                <h3 class="sub-heading">Open-shift claims <span id="claimPendingCount" class="count count-small">0</span></h3>
+                <div class="table-wrapper">
+                    <table>
+                        <thead><tr><th>Staff</th><th>Shift</th><th>Location</th><th>Places</th><th>Actions</th></tr></thead>
+                        <tbody id="claimPendingBody"><tr><td colspan="5" class="empty-msg">Loading...</td></tr></tbody>
+                    </table>
+                </div>
+
                 <h3 class="sub-heading">Leave requests <span id="leavePendingCount" class="count count-small">0</span></h3>
                 <div class="table-wrapper">
                     <table>
@@ -317,6 +325,32 @@
                             </tr>
                         </thead>
                         <tbody id="tsLeaveBody"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- open shifts - everyone -->
+            <div id="openCard" class="card">
+                <h2>Open Shifts</h2>
+                <div id="openPostWrap" class="hidden">
+                    <h3 class="sub-heading">Post an open shift</h3>
+                    <div class="filter-row">
+                        <label>Location <select id="openLocation"></select></label>
+                        <label>Date <input type="date" id="openDate"></label>
+                        <label>Start <input type="time" id="openStart" value="09:00"></label>
+                        <label>End <input type="time" id="openEnd" value="17:00"></label>
+                        <label>People needed <input type="number" id="openSlots" min="1" max="20" value="1"></label>
+                        <label class="checkbox half-day"><input type="checkbox" id="openAuto"> First come, first served</label>
+                    </div>
+                    <input type="text" id="openNote" placeholder="Note for staff (optional)">
+                    <button onclick="postOpenShift()">Post open shift</button>
+                </div>
+                <p id="openHint" class="hint"></p>
+                <div id="openStatus" class="status"></div>
+                <div class="table-wrapper">
+                    <table>
+                        <thead><tr><th>When</th><th>Location</th><th>Places</th><th>How</th><th>Status</th><th>Actions</th></tr></thead>
+                        <tbody id="openBody"><tr><td colspan="6" class="empty-msg">Loading...</td></tr></tbody>
                     </table>
                 </div>
             </div>

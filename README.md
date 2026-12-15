@@ -94,6 +94,13 @@ All routes require `Authorization: Bearer <id_token>`.
 | POST | `/availability/date` | self | `date`, `status`, `from`, `to`, `note` (overrides the weekly pattern) |
 | POST | `/availability/date/delete` | self | `date` |
 
+| GET | `/open-shifts` | staff: open ones at their locations (+ ones they claimed) / managers, admins: all at their locations, with claims | `?from=&to=` (default: yesterday to +90 days) |
+| POST | `/open-shifts` | admin, manager | `location_id`, `date`, `start_time`, `end_time`, `slots` (1–20), `auto_approve`, `note` → staff at the location are emailed |
+| POST | `/open-shifts/claim` | staff at the location | `date`, `open_id` → instant shift (first come, first served) or a pending claim |
+| POST | `/open-shifts/withdraw` | claimant | `date`, `open_id` |
+| POST | `/open-shifts/decide` | admin, location manager | `date`, `open_id`, `staff_id`, `decision` (`APPROVE`/`REJECT`), `reason` |
+| POST | `/open-shifts/cancel` | admin, location manager | `date`, `open_id` |
+
 ### Shift lifecycle
 
 ```
@@ -120,6 +127,15 @@ staff logs ──► PENDING ──► admin approves ──► APPROVED
 - **Copy previous week:** copies last week's approved shifts (same people, weekdays, times and locations) into the week shown.
 - **Draft mode:** with the switch on, shifts added from the rota (single, repeated, copied, Ctrl-dropped) are drafts: hidden from the person (shifts list, week, clock card, timesheets), never emailed, but they still block double-booking. **Publish week** makes them visible and sends each person one email listing their shifts. `log_shift`, `/shifts/repeat` and `/shifts/copy-week` take `draft: true` (managers/admins scheduling others only).
 - Bulk actions check every date with the normal rules; clashing dates are **skipped and listed**, not fatal. Each person gets **one summary email** (a short-lived `NOTICE` record, removed by DynamoDB TTL, that the notifier sends) instead of one per shift.
+
+## Open shifts
+
+- Managers post a shift with nobody assigned (location, date, times, how many people), choosing **first come, first served** or **"I'll choose"**. Staff at that location are emailed and see it with a **Claim** button.
+- Claiming checks the usual rules (location, overlaps, leave). First come, first served creates the real shift straight away; otherwise the claim waits in Pending Approvals.
+- Approving a claim creates a normal approved shift (so the usual "You've been scheduled" email goes out). When all places are filled the open shift is **FILLED** and remaining claims are turned down (and told).
+- Claims live in a map on the open-shift item with a `Version` number, so two people taking the last place at once can't both win; the loser's half-made shift is removed.
+- The rota shows unfilled places in an "Open shifts" row.
+- Stored as `PK = ORG#<org>#OPEN`, `SK = OPEN#<date>#<open_id>`.
 
 ## Availability
 
@@ -260,6 +276,6 @@ python3 tests/run_tests.py --ui     # ...plus the browser tests
 - [x] Repeating shifts and copy week (with one summary email per person)
 - [x] Draft and publish schedules
 - [x] Staff availability (weekly pattern + one-off dates, shown on the rota)
-- [ ] Open shifts
+- [x] Open shifts (first come first served, or manager chooses)
 - [ ] Shift swaps
 - [ ] UK compliance rules engine (Working Time Regulations, Employment Rights Act 2025)

@@ -2385,6 +2385,305 @@ def delete_date_availability(caller, body, query):
     return response(200, {"message": f"Removed the entry for {day}."})
 
 
+# ---------------------------------------------------------------- open shifts
+#
+# A shift with nobody assigned yet. Staff at the location claim it:
+#   * first come, first served (auto_approve) - a claim becomes a real shift at once
+#   * "I'll choose" - claims wait for an admin/location manager to approve
+# Approving creates a normal approved shift (so the usual "You've been
+# scheduled" email goes out). When every place is filled, the open shift is
+# FILLED and any remaining claims are turned down.
+#
+#   Open shift : PK = ORG#<org>#OPEN   SK = OPEN#<date>#<open_id>
+#   Claims     : a map on the item, keyed by staff ID; Version guards against races.
+
+OPEN_ID_RE = re.compile(r"^[a-f0-9]{8,32}$")
+MAX_OPEN_SLOTS = 20
+
+
+def open_key(org_id, day, open_id):
+    return {"PK": f"ORG#{org_id}#OPEN", "SK": f"OPEN#{day}#{open_id}"}
+
+
+def claims_filled(item):
+    return sum(1 for c in (item.get("Claims") or {}).values() if c.get("Status") == "APPROVED")
+
+
+def open_to_json(item, caller):
+    claims = item.get("Claims") or {}
+    out = {
+        "open_id": item["OpenId"], "date": item["Date"], "start_time": item["StartTime"], "end_time": item["EndTime"],
+        "timezone": item.get("Timezone"), "start_at": item["StartAt"], "end_at": item["EndAt"], "hours": item["Hours"],
+        "location_id": item["LocationId"], "location_name": item.get("LocationName", ""),
+        "slots": item["Slots"], "filled": claims_filled(item), "auto_approve": item.get("AutoApprove", False),
+        "note": item.get("Note", ""), "status": item["Status"], "created_by": item.get("CreatedBy"),
+        "my_claim": (claims.get(caller.staff_id) or {}).get("Status"),
+    }
+    if caller.is_admin or (caller.is_manager and item["LocationId"] in caller.location_ids):
+        out["claims"] = sorted(({"staff_id": sid, "full_name": c.get("FullName", ""), "status": c["Status"],
+                                 "claimed_at": c.get("ClaimedAt")} for sid, c in claims.items()),
+                               key=lambda c: c["claimed_at"] or "")
+    return out
+
+
+def can_manage_open(caller, item):
+    return caller.is_admin or (caller.is_manager and item.get("LocationId") in caller.location_ids)
+
+
+def org_profiles(org_id):
+    return query_all(KeyConditionExpression=Key("PK").eq(f"ORG#{org_id}") & Key("SK").begins_with("STAFF#"))
+
+
+def notify_open_reviewers(org_id, location_id, subject, message):
+    for p in org_profiles(org_id):
+        if p.get("IsActive") is False:
+            continue
+        if p.get("Role") == "ADMIN" or (p.get("Role") == "MANAGER" and location_id in staff_locations(p)):
+            queue_notice(org_id, p["StaffId"], subject, message)
+
+
+def describe_open(item):
+    day = date_cls.fromisoformat(item["Date"]).strftime("%a %-d %b %Y")
+    return f"{day}, {item['StartTime']}–{item['EndTime']} at {item.get('LocationName', '')}"
+
+
+def post_open_shift(caller, body, query):
+    require_reviewer(caller)
+    locations = get_locations(caller.org_id)
+    location_id = str(body.get("location_id") or "").strip().lower()
+    loc = locations.get(location_id)
+    if not loc or loc.get("IsActive") is False:
+        raise ApiError(400, "Choose an active location for the open shift.")
+    if caller.is_manager and location_id not in caller.location_ids:
+        raise ApiError(403, f"You don't manage {loc.get('Name')}.")
+    day = parse_date(body.get("date"))
+    start_time, end_time = resolve_times(body)
+    tz_name = location_timezone(loc)
+    start_at, end_at = shift_window(day, start_time, end_time, tz_name)
+    if start_at <= datetime.now(timezone.utc):
+        raise ApiError(400, "An open shift must start in the future.")
+    slots = body.get("slots", 1)
+    if not isinstance(slots, int) or isinstance(slots, bool) or not 1 <= slots <= MAX_OPEN_SLOTS:
+        raise ApiError(400, f"slots must be a whole number from 1 to {MAX_OPEN_SLOTS}.")
+    open_id = uuid.uuid4().hex[:12]
+    item = {
+        **open_key(caller.org_id, day, open_id), "Type": "OPEN_SHIFT", "OpenId": open_id, "OrgId": caller.org_id,
+        "LocationId": location_id, "LocationName": loc.get("Name", ""), "Date": day,
+        "StartTime": start_time, "EndTime": end_time, "Timezone": tz_name,
+        "StartAt": iso(start_at), "EndAt": iso(end_at), "Hours": window_hours(start_at, end_at),
+        "Slots": slots, "AutoApprove": body.get("auto_approve") is True, "Note": parse_reason(body.get("note")),
+        "Status": "OPEN", "Claims": {}, "Version": 0, "CreatedAt": now_iso(), "CreatedBy": caller.staff_id,
+    }
+    table.put_item(Item=item)
+
+    # Tell the staff who could take it
+    how = "first come, first served" if item["AutoApprove"] else "your manager will choose"
+    places = f"{slots} people needed" if slots > 1 else "1 person needed"
+    note = f" Note: {item['Note']}" if item["Note"] else ""
+    told = 0
+    for p in org_profiles(caller.org_id):
+        if p.get("IsActive") is not False and p.get("Role", "STAFF") == "STAFF" and location_id in staff_locations(p):
+            queue_notice(caller.org_id, p["StaffId"], f"Open shift: {describe_open(item)}",
+                         f"An open shift is available: {describe_open(item)} ({places}, {how}). "
+                         f"Open the app to claim it.{note}")
+            told += 1
+    return response(201, {"message": f"Open shift posted; {told} staff member(s) notified.", "open_id": open_id})
+
+
+def list_open_shifts(caller, body, query):
+    today = datetime.now(timezone.utc).date()
+    start = parse_date(query.get("from") or (today - timedelta(days=1)).isoformat())
+    end = parse_date(query.get("to") or (today + timedelta(days=90)).isoformat())
+    items = query_all(KeyConditionExpression=Key("PK").eq(f"ORG#{caller.org_id}#OPEN")
+                      & Key("SK").between(f"OPEN#{start}#", f"OPEN#{end}#~"))
+    visible = []
+    for item in items:
+        if can_manage_open(caller, item):
+            visible.append(item)
+        elif caller.role == "STAFF" and item["LocationId"] in caller.location_ids and (
+                item["Status"] == "OPEN" or caller.staff_id in (item.get("Claims") or {})):
+            visible.append(item)
+    visible.sort(key=lambda i: i["StartAt"])
+    return response(200, {"open_shifts": [open_to_json(i, caller) for i in visible]})
+
+
+def load_open(caller, body):
+    day = parse_date(body.get("date"))
+    open_id = str(body.get("open_id") or "").strip().lower()
+    if not OPEN_ID_RE.match(open_id):
+        raise ApiError(400, "open_id is missing or invalid.")
+    item = table.get_item(Key=open_key(caller.org_id, day, open_id)).get("Item")
+    if not item or not (can_manage_open(caller, item) or item["LocationId"] in caller.location_ids):
+        raise ApiError(404, "Open shift not found.")
+    return item
+
+
+def save_open(item, changes):
+    """Write changes only if nobody else changed the open shift meanwhile."""
+    changes = {**changes, "Version": item.get("Version", 0) + 1}
+    names = {f"#f{i}": k for i, k in enumerate(changes)}
+    values = {f":v{i}": v for i, v in enumerate(changes.values())}
+    values[":ver"] = item.get("Version", 0)
+    try:
+        table.update_item(Key={"PK": item["PK"], "SK": item["SK"]},
+                          UpdateExpression="SET " + ", ".join(f"#f{i} = :v{i}" for i in range(len(changes))),
+                          ConditionExpression="Version = :ver", ExpressionAttributeNames=names,
+                          ExpressionAttributeValues=values)
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            raise ApiError(409, "Someone else just updated this open shift. Refresh and try again.")
+        raise
+
+
+def create_claimed_shift(org_id, item, profile, actor_id):
+    """Turn a claim into a normal approved shift. Checks the usual rules first."""
+    staff_id = profile["StaffId"]
+    locations = get_locations(org_id)
+    start_at, end_at = datetime.fromisoformat(item["StartAt"]), datetime.fromisoformat(item["EndAt"])
+    other = find_overlapping_shift(org_id, staff_id, start_at, end_at, locations)
+    if other:
+        raise overlap_error(staff_id, other, locations)
+    check_not_on_leave(org_id, staff_id, item["Date"])
+    now = now_iso()
+    shift_id = uuid.uuid4().hex[:12]
+    table.put_item(Item={
+        **shift_key(org_id, staff_id, item["Date"], shift_id),
+        "GSI1PK": org_shifts_gsi_pk(org_id), "GSI1SK": f"{item['Date']}#{staff_id}#{shift_id}",
+        "Type": "SHIFT", "ShiftId": shift_id, "OrgId": org_id, "StaffId": staff_id,
+        "FullName": profile.get("FullName", ""), "JobTitle": profile.get("JobTitle", ""),
+        "Date": item["Date"], "StartTime": item["StartTime"], "EndTime": item["EndTime"], "Timezone": item["Timezone"],
+        "StartAt": item["StartAt"], "EndAt": item["EndAt"], "ShiftType": classify_shift(item["StartTime"]),
+        "Hours": item["Hours"], "Status": "APPROVED", "LocationId": item["LocationId"], "LocationName": item.get("LocationName", ""),
+        "CreatedAt": now, "CreatedBy": actor_id, "ReviewedBy": actor_id, "ReviewedAt": now,
+        "FromOpenShift": item["OpenId"],
+    })
+    return shift_id
+
+
+def fill_status(item, claims):
+    filled = sum(1 for c in claims.values() if c["Status"] == "APPROVED")
+    if filled >= item["Slots"]:
+        for c in claims.values():
+            if c["Status"] == "PENDING":
+                c["Status"] = "REJECTED"
+                c["Reason"] = "All places were filled"
+        return "FILLED"
+    return "OPEN"
+
+
+def claim_open_shift(caller, body, query):
+    item = load_open(caller, body)
+    if caller.role != "STAFF":
+        raise ApiError(403, "Managers and admins schedule shifts directly instead of claiming them.")
+    if item["LocationId"] not in caller.location_ids:
+        raise ApiError(403, "You don't work at this location.")
+    if item["Status"] != "OPEN":
+        raise ApiError(409, f"This open shift is {item['Status'].lower()}.")
+    if datetime.fromisoformat(item["StartAt"]) <= datetime.now(timezone.utc):
+        raise ApiError(409, "This shift has already started.")
+    claims = dict(item.get("Claims") or {})
+    if caller.staff_id in claims and claims[caller.staff_id]["Status"] in ("PENDING", "APPROVED"):
+        raise ApiError(409, "You've already claimed this shift.")
+    # Check now that the person could actually work it
+    locations = get_locations(caller.org_id)
+    other = find_overlapping_shift(caller.org_id, caller.staff_id, datetime.fromisoformat(item["StartAt"]),
+                                   datetime.fromisoformat(item["EndAt"]), locations)
+    if other:
+        raise overlap_error(caller.staff_id, other, locations)
+    check_not_on_leave(caller.org_id, caller.staff_id, item["Date"])
+
+    claim = {"Status": "PENDING", "FullName": caller.full_name, "ClaimedAt": now_iso()}
+    if item.get("AutoApprove"):
+        claim["ShiftId"] = create_claimed_shift(caller.org_id, item, caller.profile, caller.staff_id)
+        claim["Status"] = "APPROVED"
+    claims[caller.staff_id] = claim
+    try:
+        save_open(item, {"Claims": claims, "Status": fill_status(item, claims)})
+    except ApiError:
+        if claim.get("ShiftId"):   # lost a race for the last place: undo the shift we just made
+            table.delete_item(Key=shift_key(caller.org_id, caller.staff_id, item["Date"], claim["ShiftId"]))
+        raise
+    if claim["Status"] == "APPROVED":
+        notify_open_reviewers(caller.org_id, item["LocationId"], f"Open shift claimed by {caller.full_name}",
+                              f"{caller.full_name} ({caller.staff_id}) took the open shift {describe_open(item)} (first come, first served).")
+        return response(200, {"message": f"It's yours: {describe_open(item)}.", "status": "APPROVED"})
+    notify_open_reviewers(caller.org_id, item["LocationId"], f"Claim for an open shift from {caller.full_name}",
+                          f"{caller.full_name} ({caller.staff_id}) would like the open shift {describe_open(item)}. Approve or reject it in the app.")
+    return response(200, {"message": "Claim sent. Your manager will confirm.", "status": "PENDING"})
+
+
+def withdraw_claim(caller, body, query):
+    item = load_open(caller, body)
+    claims = dict(item.get("Claims") or {})
+    if (claims.get(caller.staff_id) or {}).get("Status") != "PENDING":
+        raise ApiError(409, "You have no pending claim on this shift.")
+    claims[caller.staff_id] = {**claims[caller.staff_id], "Status": "WITHDRAWN"}
+    save_open(item, {"Claims": claims})
+    return response(200, {"message": "Claim withdrawn."})
+
+
+def decide_claim(caller, body, query):
+    require_reviewer(caller)
+    item = load_open(caller, body)
+    if not can_manage_open(caller, item):
+        raise ApiError(404, "Open shift not found.")
+    staff_id = clean_staff_id(body.get("staff_id"))
+    claims = dict(item.get("Claims") or {})
+    if (claims.get(staff_id) or {}).get("Status") != "PENDING":
+        raise ApiError(409, "That claim isn't pending.")
+    decision = str(body.get("decision") or "").strip().upper()
+    if decision not in ("APPROVE", "REJECT"):
+        raise ApiError(400, "decision must be APPROVE or REJECT.")
+    claim = dict(claims[staff_id])
+    if decision == "REJECT":
+        claim.update({"Status": "REJECTED", "Reason": parse_reason(body.get("reason")) or "Not selected"})
+        claims[staff_id] = claim
+        save_open(item, {"Claims": claims})
+        queue_notice(caller.org_id, staff_id, "Open shift: not this time",
+                     f"Your claim for the open shift {describe_open(item)} wasn't accepted. Reason: {claim['Reason']}")
+        return response(200, {"message": f"Claim from {claim.get('FullName')} rejected."})
+
+    if item["Status"] != "OPEN":
+        raise ApiError(409, f"This open shift is {item['Status'].lower()}.")
+    profile = get_profile(caller.org_id, staff_id)
+    if not profile or profile.get("IsActive") is False:
+        raise ApiError(400, f"Staff {staff_id} is no longer active.")
+    profile.setdefault("StaffId", staff_id)
+    claim["ShiftId"] = create_claimed_shift(caller.org_id, item, profile, caller.staff_id)
+    claim["Status"] = "APPROVED"
+    claims[staff_id] = claim
+    status = fill_status(item, claims)
+    try:
+        save_open(item, {"Claims": claims, "Status": status})
+    except ApiError:
+        table.delete_item(Key=shift_key(caller.org_id, staff_id, item["Date"], claim["ShiftId"]))
+        raise
+    for sid, c in claims.items():   # tell anyone turned down because it's now full
+        if c["Status"] == "REJECTED" and c.get("Reason") == "All places were filled" and (item.get("Claims") or {}).get(sid, {}).get("Status") == "PENDING":
+            queue_notice(caller.org_id, sid, "Open shift: not this time",
+                         f"The open shift {describe_open(item)} has been filled.")
+    extra = " All places are now filled." if status == "FILLED" else ""
+    return response(200, {"message": f"{claim.get('FullName')} gets the shift.{extra}"})
+
+
+def cancel_open_shift(caller, body, query):
+    require_reviewer(caller)
+    item = load_open(caller, body)
+    if not can_manage_open(caller, item):
+        raise ApiError(404, "Open shift not found.")
+    if item["Status"] == "CANCELLED":
+        raise ApiError(409, "This open shift is already cancelled.")
+    claims = dict(item.get("Claims") or {})
+    for sid, c in claims.items():
+        if c["Status"] == "PENDING":
+            claims[sid] = {**c, "Status": "REJECTED", "Reason": "Open shift cancelled"}
+            queue_notice(caller.org_id, sid, "Open shift cancelled", f"The open shift {describe_open(item)} has been cancelled.")
+    save_open(item, {"Status": "CANCELLED", "Claims": claims, "CancelledBy": caller.staff_id})
+    filled = claims_filled(item)
+    extra = f" The {filled} shift(s) already given out stay on the rota." if filled else ""
+    return response(200, {"message": f"Open shift cancelled.{extra}"})
+
+
 ROUTES = {
     ("GET", "/me"): get_me,
     ("GET", "/locations"): list_locations,
@@ -2413,6 +2712,12 @@ ROUTES = {
     ("POST", "/leave/review"): review_leave,
     ("POST", "/leave/cancel"): cancel_leave,
     ("GET", "/leave/balance"): leave_balance,
+    ("GET", "/open-shifts"): list_open_shifts,
+    ("POST", "/open-shifts"): post_open_shift,
+    ("POST", "/open-shifts/claim"): claim_open_shift,
+    ("POST", "/open-shifts/withdraw"): withdraw_claim,
+    ("POST", "/open-shifts/decide"): decide_claim,
+    ("POST", "/open-shifts/cancel"): cancel_open_shift,
     ("GET", "/availability"): get_availability,
     ("GET", "/availability/team"): team_availability,
     ("POST", "/availability/weekly"): set_weekly_availability,

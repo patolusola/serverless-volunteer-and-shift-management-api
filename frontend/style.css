@@ -241,3 +241,9 @@ select:disabled, input:disabled { opacity: 0.6; }
     .avail-weekly { grid-template-columns: 1fr 1fr; }
     .avail-weekly .day { grid-column: 1 / -1; margin-top: 6px; }
 }
+
+/* open shifts */
+.chip-open { background: rgba(192, 132, 252, 0.14); border: 1px dashed #c084fc; color: #f3e8ff; }
+.rota-name.open-row { color: #d8b4fe; }
+#openSlots { width: 90px; min-width: 0; }
+.claim-list { font-size: 12px; color: #aaa; margin-top: 4px; }

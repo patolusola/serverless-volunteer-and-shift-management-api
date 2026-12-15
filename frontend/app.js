@@ -189,6 +189,8 @@ function showDashboard(user) {
     el('rosterTitle').textContent = isAdmin() ? 'Registered Staff Roster' : 'Staff at Your Locations';
     el('timesheetsTitle').textContent = isReviewer() ? 'Timesheets' : 'My Timesheet';
     el('leaveStaffIdWrap').classList.toggle('hidden', !isReviewer());
+    el('openPostWrap').classList.toggle('hidden', !isReviewer());
+    el('openHint').textContent = isReviewer() ? 'Open shifts at your locations, with who has claimed them.' : 'Shifts at your locations that need someone. Claim one to put yourself forward.';
     el('leaveListTitle').textContent = isReviewer() ? 'Team leave (last 30 days and coming year)' : 'My leave';
     renderBalance();
     el('tsLocationWrap').classList.toggle('hidden', !isReviewer());
@@ -229,6 +231,7 @@ function fillLocationControls() {
     const rotaChosen = rotaSel.value;
     rotaSel.replaceChildren(...(isAdmin() ? [new Option('All locations', '')] : []), ...locs.map(l => new Option(l.name, l.location_id)));
     if ([...rotaSel.options].some(o => o.value === rotaChosen)) rotaSel.value = rotaChosen;
+    el('openLocation').replaceChildren(...locs.filter(l => l.is_active !== false).map(l => new Option(l.name, l.location_id)));
     for (const id of ['shiftsLocationFilter', 'tsLocation']) {
         const filter = el(id);
         const chosen = filter.value;
@@ -742,6 +745,7 @@ async function loadDashboardData() {
     loadTimesheets();
     loadLeave();
     loadAvailability();
+    loadOpenShifts();
 
     try {
         const { shifts = [] } = await api('/shifts');
@@ -1040,7 +1044,7 @@ async function loadPendingTimesheets() {
 }
 
 function updatePendingTotal() {
-    el('pendingTotal').textContent = Number(el('pendingCount').textContent || 0) + pendingTimesheets.length + pendingLeave.length;
+    el('pendingTotal').textContent = Number(el('pendingCount').textContent || 0) + pendingTimesheets.length + pendingLeave.length + pendingClaims.length;
 }
 
 async function approveTimesheet(r) {
@@ -1536,6 +1540,25 @@ function renderRota() {
     }
 
     const dayTotals = days.map(() => 0);
+    // Open shifts (managers/admins): a row of unfilled shifts
+    const openThisWeek = isReviewer() ? openRows.filter(o => o.status === 'OPEN' && days.includes(o.date) && (!locationId || o.location_id === locationId)) : [];
+    if (openThisWeek.length) {
+        const name = div('rota-name open-row');
+        name.append(withSub('Open shifts', `${openThisWeek.reduce((t, o) => t + o.slots - o.filled, 0)} place(s) to fill`));
+        cells.push(name);
+        for (const day of days) {
+            const c = div(`rota-cell${day === today ? ' today' : ''}`);
+            for (const o of openThisWeek.filter(o => o.date === day)) {
+                const chip = div('chip chip-open');
+                chip.append(`${o.start_time}–${o.end_time}`);
+                chip.append(Object.assign(document.createElement('small'), { textContent: `${o.filled}/${o.slots} filled${!locationId ? ` · ${o.location_name}` : ''}` }));
+                chip.title = 'Open shift - see the Open Shifts card';
+                chip.addEventListener('click', () => el('openCard').scrollIntoView({ behavior: 'smooth' }));
+                c.append(chip);
+            }
+            cells.push(c);
+        }
+    }
     if (people.length === 0) {
         const empty = div('rota-name', isAdmin() ? 'No staff at this location yet.' : 'No staff to show.');
         empty.style.gridColumn = '1 / -1';
@@ -1896,3 +1919,109 @@ async function removeDateAvailability(day) {
 document.addEventListener('change', e => {
     if (e.target && e.target.id === 'availDateStatus') el('availDateTimes').classList.toggle('hidden', e.target.value !== 'PARTIAL');
 });
+
+// ------------------------------------------------------------------ open shifts
+let openRows = [];
+let pendingClaims = [];
+
+function openWhen(o) {
+    return withSub(fmtDate(o.date), `${o.start_time}–${o.end_time} (${o.hours}h)`);
+}
+
+async function loadOpenShifts() {
+    try {
+        const { open_shifts = [] } = await api('/open-shifts');
+        openRows = open_shifts;
+        renderOpenShifts();
+        renderRota();
+    } catch (err) {
+        if (err.message !== 'Not signed in') setEmptyMessage('openBody', 6, err.message, true);
+    }
+}
+
+function renderOpenShifts() {
+    if (!openRows.length) {
+        setEmptyMessage('openBody', 6, isReviewer() ? 'No open shifts posted.' : 'No open shifts at your locations right now.');
+    } else {
+        el('openBody').replaceChildren(...openRows.map(o => {
+            const actions = document.createElement('div');
+            actions.className = 'actions';
+            const status = document.createElement('div');
+            const badge = document.createElement('span');
+            const shown = o.my_claim || o.status;
+            badge.className = `badge badge-${{ OPEN: 'pending', FILLED: 'approved', CANCELLED: 'cancelled', PENDING: 'pending', APPROVED: 'approved', REJECTED: 'rejected', WITHDRAWN: 'cancelled' }[shown] || 'pending'}`;
+            badge.textContent = o.my_claim ? { PENDING: 'Claim pending', APPROVED: "It's yours", REJECTED: 'Not this time', WITHDRAWN: 'Withdrawn' }[o.my_claim] : shown.charAt(0) + shown.slice(1).toLowerCase();
+            status.append(badge);
+            if (o.note) status.append(Object.assign(document.createElement('div'), { className: 'reason', textContent: o.note }));
+            if (isReviewer()) {
+                const claims = (o.claims || []).filter(c => c.status !== 'WITHDRAWN');
+                if (claims.length) status.append(Object.assign(document.createElement('div'), {
+                    className: 'claim-list', textContent: claims.map(c => `${c.full_name}: ${c.status.toLowerCase()}`).join(', ') }));
+                if (o.status === 'OPEN') actions.append(actionButton('Cancel', '#ef4444', () => cancelOpen(o)));
+            } else if (o.status === 'OPEN' && !['PENDING', 'APPROVED'].includes(o.my_claim)) {
+                actions.append(actionButton('Claim', '#22c55e', () => claimOpen(o)));
+            } else if (o.my_claim === 'PENDING') {
+                actions.append(actionButton('Withdraw', '#555', () => withdrawOpen(o)));
+            }
+            return makeRow([openWhen(o), o.location_name, `${o.filled}/${o.slots} filled`,
+                            o.auto_approve ? 'First come, first served' : 'Manager chooses', status, actions]);
+        }));
+    }
+    if (isReviewer()) {
+        pendingClaims = openRows.filter(o => o.status === 'OPEN').flatMap(o => (o.claims || []).filter(c => c.status === 'PENDING').map(c => ({ o, c })));
+        el('claimPendingCount').textContent = pendingClaims.length;
+        updatePendingTotal();
+        if (!pendingClaims.length) return setEmptyMessage('claimPendingBody', 5, 'No claims waiting.');
+        el('claimPendingBody').replaceChildren(...pendingClaims.map(({ o, c }) => {
+            const actions = document.createElement('div');
+            actions.className = 'actions';
+            actions.append(
+                actionButton('Approve', '#22c55e', () => decideClaim(o, c, 'APPROVE')),
+                actionButton('Reject', '#ef4444', () => decideClaim(o, c, 'REJECT')),
+            );
+            return makeRow([withSub(c.full_name, c.staff_id), openWhen(o), o.location_name, `${o.filled}/${o.slots} filled`, actions]);
+        }));
+    }
+}
+
+async function openCall(path, body, statusId = 'openStatus') {
+    setStatus(statusId, 'Saving...', 'loading');
+    try {
+        const result = await api(path, { method: 'POST', body: JSON.stringify(body) });
+        setStatus(statusId, result.message, 'success');
+        loadDashboardData();
+        return true;
+    } catch (err) {
+        setStatus(statusId, err.message, 'error');
+        return false;
+    }
+}
+
+function openRef(o) { return { date: o.date, open_id: o.open_id }; }
+
+async function postOpenShift() {
+    const body = {
+        location_id: el('openLocation').value, date: el('openDate').value,
+        start_time: el('openStart').value, end_time: el('openEnd').value,
+        slots: Number(el('openSlots').value || 1), auto_approve: el('openAuto').checked, note: el('openNote').value.trim(),
+    };
+    if (!body.date) return setStatus('openStatus', 'Choose a date.', 'error');
+    if (await openCall('/open-shifts', body)) { el('openDate').value = ''; el('openNote').value = ''; }
+}
+
+function claimOpen(o) { return openCall('/open-shifts/claim', openRef(o)); }
+function withdrawOpen(o) { return openCall('/open-shifts/withdraw', openRef(o)); }
+
+function decideClaim(o, c, decision) {
+    let reason = '';
+    if (decision === 'REJECT') {
+        reason = prompt(`Reason for turning down ${c.full_name} (they will see this):`);
+        if (reason === null) return;
+    }
+    return openCall('/open-shifts/decide', { ...openRef(o), staff_id: c.staff_id, decision, reason }, 'pendingStatus');
+}
+
+function cancelOpen(o) {
+    if (!confirm(`Cancel the open shift on ${o.date}, ${o.start_time}–${o.end_time}? Anyone waiting on a claim is told.`)) return;
+    return openCall('/open-shifts/cancel', openRef(o));
+}
