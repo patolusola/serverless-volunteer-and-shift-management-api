@@ -679,6 +679,7 @@ function shiftActions(s) {
             actionButton('Cancel', '#ef4444', () => cancelShift(s)),
         );
     }
+    if (canSwap(s)) actions.append(actionButton('Swap', '#8b5cf6', () => openSwapPanel(s)));
     return actions;
 }
 
@@ -746,6 +747,7 @@ async function loadDashboardData() {
     loadLeave();
     loadAvailability();
     loadOpenShifts();
+    loadSwaps();
 
     try {
         const { shifts = [] } = await api('/shifts');
@@ -1044,7 +1046,7 @@ async function loadPendingTimesheets() {
 }
 
 function updatePendingTotal() {
-    el('pendingTotal').textContent = Number(el('pendingCount').textContent || 0) + pendingTimesheets.length + pendingLeave.length + pendingClaims.length;
+    el('pendingTotal').textContent = Number(el('pendingCount').textContent || 0) + pendingTimesheets.length + pendingLeave.length + pendingClaims.length + pendingSwaps.length;
 }
 
 async function approveTimesheet(r) {
@@ -1790,6 +1792,8 @@ function openRotaShift(s) {
             const reason = prompt(`Cancel ${s.full_name}'s shift on ${s.date}, ${shiftTimes(s)}? Optional reason (they will see this):`);
             if (reason !== null) rotaCall('/shifts/cancel', { ...shiftRef(s), reason });
         }));
+    } else if (canSwap(s)) {
+        actions.append(actionButton('Swap / give away', '#8b5cf6', () => { closeRotaPanel(); openSwapPanel(s); }));
     } else if (s.clock_in && canReview(s)) {
         info.textContent += ' · already started: use Correct on the timesheet to change times';
     }
@@ -2024,4 +2028,141 @@ function decideClaim(o, c, decision) {
 function cancelOpen(o) {
     if (!confirm(`Cancel the open shift on ${o.date}, ${o.start_time}–${o.end_time}? Anyone waiting on a claim is told.`)) return;
     return openCall('/open-shifts/cancel', openRef(o));
+}
+
+// ------------------------------------------------------------------ shift swaps
+let swapRows = [];
+let pendingSwaps = [];
+let swapShift = null;        // my shift being offered
+let swapColleagues = [];
+
+function canSwap(s) {
+    return s.staff_id === currentUser.staff_id && s.status === 'APPROVED' && !s.draft && !s.clock_in &&
+        Date.parse(s.start_at) > Date.now() &&
+        !swapRows.some(w => ['PENDING_COLLEAGUE', 'PENDING_MANAGER'].includes(w.status) &&
+                            [w.from_shift.shift_id, w.to_shift && w.to_shift.shift_id].includes(s.shift_id));
+}
+
+function refText(r) {
+    return `${fmtDate(r.date, false)} ${r.start_time}–${r.end_time}${r.location_name ? ` at ${r.location_name}` : ''}`;
+}
+
+function swapSummary(w) {
+    return w.kind === 'GIVE'
+        ? withSub(`${w.from_name} → ${w.to_name}`, 'give away')
+        : withSub(`${w.from_name} ⇄ ${w.to_name}`, 'swap');
+}
+
+function swapShifts(w) {
+    const wrap = document.createElement('div');
+    wrap.append(`${w.from_name}'s ${refText(w.from_shift)}`);
+    if (w.to_shift) wrap.append(Object.assign(document.createElement('div'), { className: 'cell-sub', textContent: `for ${w.to_name}'s ${refText(w.to_shift)}` }));
+    if (w.note) wrap.append(Object.assign(document.createElement('div'), { className: 'reason', textContent: w.note }));
+    return wrap;
+}
+
+function swapStatusBadge(w) {
+    const labels = { PENDING_COLLEAGUE: `Waiting for ${w.to_name}`, PENDING_MANAGER: 'Waiting for a manager', APPROVED: 'Approved',
+                     DECLINED: 'Declined', REJECTED: 'Not approved', CANCELLED: 'Cancelled' };
+    const cls = { PENDING_COLLEAGUE: 'pending', PENDING_MANAGER: 'pending', APPROVED: 'approved', DECLINED: 'rejected', REJECTED: 'rejected', CANCELLED: 'cancelled' };
+    const wrap = document.createElement('div');
+    wrap.append(Object.assign(document.createElement('span'), { className: `badge badge-${cls[w.status]}`, textContent: labels[w.status] }));
+    if (w.reason && w.reason !== 'Declined' && ['DECLINED', 'REJECTED'].includes(w.status)) wrap.append(Object.assign(document.createElement('div'), { className: 'reason', textContent: w.reason }));
+    return wrap;
+}
+
+async function loadSwaps() {
+    try {
+        swapRows = (await api('/swaps')).swaps || [];
+    } catch (err) {
+        if (err.message !== 'Not signed in') setEmptyMessage('swapBody', 4, err.message, true);
+        return;
+    }
+    const mine = swapRows.filter(w => [w.from_staff_id, w.to_staff_id].includes(currentUser.staff_id));
+    if (!mine.length) setEmptyMessage('swapBody', 4, 'No swap requests.');
+    else el('swapBody').replaceChildren(...mine.map(w => {
+        const actions = document.createElement('div');
+        actions.className = 'actions';
+        if (w.status === 'PENDING_COLLEAGUE' && w.to_staff_id === currentUser.staff_id) {
+            actions.append(actionButton('Accept', '#22c55e', () => swapCall('/swaps/respond', { swap_id: w.swap_id, decision: 'ACCEPT' })),
+                           actionButton('Decline', '#ef4444', () => swapCall('/swaps/respond', { swap_id: w.swap_id, decision: 'DECLINE' })));
+        }
+        if (['PENDING_COLLEAGUE', 'PENDING_MANAGER'].includes(w.status) && w.from_staff_id === currentUser.staff_id) {
+            actions.append(actionButton('Cancel', '#555', () => swapCall('/swaps/cancel', { swap_id: w.swap_id })));
+        }
+        return makeRow([swapSummary(w), swapShifts(w), swapStatusBadge(w), actions]);
+    }));
+    if (isReviewer()) {
+        pendingSwaps = swapRows.filter(w => w.can_approve);
+        el('swapPendingCount').textContent = pendingSwaps.length;
+        updatePendingTotal();
+        if (!pendingSwaps.length) setEmptyMessage('swapPendingBody', 3, 'No swaps waiting.');
+        else el('swapPendingBody').replaceChildren(...pendingSwaps.map(w => {
+            const actions = document.createElement('div');
+            actions.className = 'actions';
+            actions.append(actionButton('Approve', '#22c55e', () => swapCall('/swaps/decide', { swap_id: w.swap_id, decision: 'APPROVE' }, 'pendingStatus')),
+                           actionButton('Reject', '#ef4444', () => {
+                               const reason = prompt(`Reason for not approving this swap (${w.from_name} and ${w.to_name} will see it):`);
+                               if (reason !== null) swapCall('/swaps/decide', { swap_id: w.swap_id, decision: 'REJECT', reason }, 'pendingStatus');
+                           }));
+            return makeRow([swapSummary(w), swapShifts(w), actions]);
+        }));
+    }
+    renderShifts();
+}
+
+async function swapCall(path, body, statusId = 'swapStatus') {
+    setStatus(statusId, 'Saving...', 'loading');
+    try {
+        const result = await api(path, { method: 'POST', body: JSON.stringify(body) });
+        setStatus(statusId, result.message, 'success');
+        loadDashboardData();
+        return true;
+    } catch (err) {
+        setStatus(statusId, err.message, 'error');
+        return false;
+    }
+}
+
+async function openSwapPanel(s) {
+    swapShift = s;
+    el('swapTitle').textContent = `Swap or give away: ${fmtDate(s.date)}, ${shiftTimes(s)}${s.location_name ? ` at ${s.location_name}` : ''}`;
+    el('swapPanel').classList.remove('hidden');
+    el('swapCard').scrollIntoView({ behavior: 'smooth' });
+    setStatus('swapStatus', 'Finding colleagues...', 'loading');
+    try {
+        swapColleagues = (await api(`/swaps/colleagues?${new URLSearchParams({ date: s.date, shift_id: s.shift_id })}`)).colleagues;
+        setStatus('swapStatus', swapColleagues.length ? '' : 'Nobody else works at this location.', swapColleagues.length ? '' : 'error');
+    } catch (err) {
+        swapColleagues = [];
+        setStatus('swapStatus', err.message, 'error');
+    }
+    el('swapColleague').replaceChildren(...swapColleagues.map(c => new Option(c.full_name, c.staff_id)));
+    renderSwapPanel();
+}
+
+function renderSwapPanel() {
+    const swap = el('swapKind').value === 'SWAP';
+    el('swapTheirWrap').classList.toggle('hidden', !swap);
+    const c = swapColleagues.find(x => x.staff_id === el('swapColleague').value);
+    const shifts = c ? c.shifts : [];
+    el('swapTheirShift').replaceChildren(...(shifts.length ? shifts.map(r => new Option(refText(r), `${r.date}|${r.shift_id}`))
+                                                            : [new Option('(no upcoming shifts you could take)', '')]));
+}
+
+function closeSwapPanel() {
+    swapShift = null;
+    el('swapPanel').classList.add('hidden');
+}
+
+async function sendSwap() {
+    const body = { kind: el('swapKind').value, date: swapShift.date, shift_id: swapShift.shift_id,
+                   to_staff_id: el('swapColleague').value, note: el('swapNote').value.trim() };
+    if (!body.to_staff_id) return setStatus('swapStatus', 'Choose a colleague.', 'error');
+    if (body.kind === 'SWAP') {
+        const [d, id] = el('swapTheirShift').value.split('|');
+        if (!id) return setStatus('swapStatus', 'Choose which of their shifts you would take.', 'error');
+        Object.assign(body, { their_date: d, their_shift_id: id });
+    }
+    if (await swapCall('/swaps', body)) { el('swapNote').value = ''; closeSwapPanel(); }
 }

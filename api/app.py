@@ -1201,6 +1201,7 @@ def update_shift(caller, body, query):
             **changes,
         }
         new_item.pop("ReassignedFrom", None)
+        new_item.pop("SwapId", None)   # only the swap's own move is silent
         if target:
             new_item.update({
                 "StaffId": staff_id,
@@ -2684,6 +2685,330 @@ def cancel_open_shift(caller, body, query):
     return response(200, {"message": f"Open shift cancelled.{extra}"})
 
 
+# ---------------------------------------------------------------- shift swaps
+#
+#   request ──► PENDING_COLLEAGUE ──accept──► PENDING_MANAGER ──approve──► APPROVED
+#                  │ decline ► DECLINED          │ reject ► REJECTED
+#                  └ requester cancels ► CANCELLED (also while waiting for the manager)
+#
+# GIVE: the requester's shift goes to the colleague.
+# SWAP: the two people exchange shifts.
+# Approval moves the shift(s) in ONE DynamoDB transaction, with conditions that
+# each shift is still approved and not started - so a swap can never half-happen.
+#
+#   Swap : PK = ORG#<org>#SWAPS  SK = SWAP#<swap_id>
+
+SWAP_ID_RE = re.compile(r"^[a-f0-9]{8,32}$")
+SWAP_OPEN = {"PENDING_COLLEAGUE", "PENDING_MANAGER"}
+
+
+def swap_key(org_id, swap_id):
+    return {"PK": f"ORG#{org_id}#SWAPS", "SK": f"SWAP#{swap_id}"}
+
+
+def shift_ref_json(item):
+    start_time, end_time, _ = item_times(item)
+    return {"staff_id": item["StaffId"], "date": item["Date"], "shift_id": item["ShiftId"],
+            "start_time": start_time, "end_time": end_time, "location_id": item.get("LocationId"),
+            "location_name": item.get("LocationName", "")}
+
+
+def describe_ref(ref):
+    day = date_cls.fromisoformat(ref["date"]).strftime("%a %-d %b")
+    where = f" at {ref['location_name']}" if ref.get("location_name") else ""
+    return f"{day} {ref['start_time']}–{ref['end_time']}{where}"
+
+
+def get_shift(org_id, ref):
+    return table.get_item(Key=shift_key(org_id, ref["staff_id"], ref["date"], ref["shift_id"])).get("Item")
+
+
+def swappable(item, owner_id):
+    """The shift must belong to owner_id, be approved and published, and not started."""
+    if not item or item["StaffId"] != owner_id:
+        return "That shift no longer exists or has changed hands."
+    if effective_status(item) != "APPROVED" or item.get("Draft"):
+        return "Only approved shifts can be swapped."
+    if item.get("ClockInAt"):
+        return "That shift has already started."
+    if item_window(item)[0] <= datetime.now(timezone.utc):
+        return "That shift has already started."
+    return None
+
+
+def swap_problems(org_id, swap):
+    """Re-check a swap against the current data. Returns (problem, from_item, to_item)."""
+    from_item = get_shift(org_id, swap["FromShift"])
+    problem = swappable(from_item, swap["FromStaffId"])
+    to_item = None
+    if not problem and swap.get("ToShift"):
+        to_item = get_shift(org_id, swap["ToShift"])
+        problem = swappable(to_item, swap["ToStaffId"])
+    if problem:
+        return problem, from_item, to_item
+    locations = get_locations(org_id)
+    profiles = {p["StaffId"]: p for p in org_profiles(org_id)}
+    # Each person, after the swap: must work at the location, not be on leave, not double-booked
+    moves = [(swap["ToStaffId"], from_item, to_item)]
+    if to_item:
+        moves.append((swap["FromStaffId"], to_item, from_item))
+    for person, shift, giving_up in moves:
+        profile = profiles.get(person)
+        if not profile or profile.get("IsActive") is False:
+            return f"{person} is no longer active.", from_item, to_item
+        if shift.get("LocationId") and shift["LocationId"] not in staff_locations(profile):
+            return f"{profile.get('FullName')} doesn't work at {shift.get('LocationName')}.", from_item, to_item
+        start_at, end_at = item_window(shift, locations)
+        other = find_overlapping_shift(org_id, person, start_at, end_at, locations,
+                                       exclude_shift_id=giving_up["ShiftId"] if giving_up else None)
+        if other:
+            return overlap_error(person, other, locations).message, from_item, to_item
+        leave = approved_leave_on(org_id, person, shift["Date"])
+        if leave:
+            return f"{profile.get('FullName')} is on approved leave on {shift['Date']}.", from_item, to_item
+    return None, from_item, to_item
+
+
+def swap_to_json(item, caller):
+    return {
+        "swap_id": item["SwapId"], "kind": item["Kind"], "status": item["Status"], "note": item.get("Note", ""),
+        "from_staff_id": item["FromStaffId"], "from_name": item.get("FromName", ""), "from_shift": item["FromShift"],
+        "to_staff_id": item["ToStaffId"], "to_name": item.get("ToName", ""), "to_shift": item.get("ToShift"),
+        "reason": item.get("Reason", ""), "created_at": item.get("CreatedAt"),
+        "can_approve": item["Status"] == "PENDING_MANAGER" and can_approve_swap(caller, item),
+    }
+
+
+def swap_locations(item):
+    """Locations of the shift(s) in a swap (stored with lower-case keys, see shift_ref_json)."""
+    return {item["FromShift"].get("location_id")} | ({item["ToShift"].get("location_id")} if item.get("ToShift") else set())
+
+
+def can_approve_swap(caller, item):
+    if caller.staff_id in (item["FromStaffId"], item["ToStaffId"]):
+        return False   # never approve a swap you're part of
+    if caller.is_admin:
+        return True
+    locs = swap_locations(item)
+    return caller.is_manager and locs <= caller.location_ids
+
+
+def swap_reviewers(org_id, item):
+    locs = swap_locations(item)
+    for p in org_profiles(org_id):
+        if p.get("IsActive") is False or p["StaffId"] in (item["FromStaffId"], item["ToStaffId"]):
+            continue
+        if p.get("Role") == "ADMIN" or (p.get("Role") == "MANAGER" and locs <= staff_locations(p)):
+            yield p["StaffId"]
+
+
+def swap_colleagues(caller, body, query):
+    """Who the caller could give a shift to / swap with, and their swappable shifts."""
+    ref = {"staff_id": caller.staff_id, "date": parse_date(query.get("date")), "shift_id": str(query.get("shift_id") or "").lower()}
+    if not SHIFT_ID_RE.match(ref["shift_id"]):
+        raise ApiError(400, "shift_id is missing or invalid.")
+    item = get_shift(caller.org_id, ref)
+    problem = swappable(item, caller.staff_id)
+    if problem:
+        raise ApiError(400, problem)
+    now = datetime.now(timezone.utc)
+    result = []
+    for p in sorted(org_profiles(caller.org_id), key=lambda p: p.get("FullName", "").lower()):
+        if p["StaffId"] == caller.staff_id or p.get("IsActive") is False or item.get("LocationId") not in staff_locations(p):
+            continue
+        theirs = []
+        for s in query_all(KeyConditionExpression=Key("PK").eq(staff_shifts_pk(caller.org_id, p["StaffId"]))
+                           & Key("SK").between(f"SHIFT#{now.date().isoformat()}#", "SHIFT#9999#")):
+            if not swappable(s, p["StaffId"]) and (not s.get("LocationId") or s["LocationId"] in caller.location_ids):
+                theirs.append(shift_ref_json(s))
+        result.append({"staff_id": p["StaffId"], "full_name": p.get("FullName", ""),
+                       "shifts": sorted(theirs, key=lambda s: (s["date"], s["start_time"]))[:30]})
+    return response(200, {"colleagues": result})
+
+
+def request_swap(caller, body, query):
+    kind = str(body.get("kind") or "").strip().upper()
+    if kind not in ("GIVE", "SWAP"):
+        raise ApiError(400, "kind must be GIVE or SWAP.")
+    from_ref = {"staff_id": caller.staff_id, "date": parse_date(body.get("date")), "shift_id": str(body.get("shift_id") or "").lower()}
+    if not SHIFT_ID_RE.match(from_ref["shift_id"]):
+        raise ApiError(400, "shift_id is missing or invalid.")
+    to_staff = clean_staff_id(body.get("to_staff_id"))
+    if to_staff == caller.staff_id:
+        raise ApiError(400, "Choose a colleague.")
+    colleague = get_profile(caller.org_id, to_staff)
+    if not colleague:
+        raise ApiError(404, f"Staff ID '{to_staff}' not found.")
+    swap = {"Kind": kind, "FromStaffId": caller.staff_id, "ToStaffId": to_staff,
+            "FromShift": {"staff_id": caller.staff_id, "date": from_ref["date"], "shift_id": from_ref["shift_id"]}}
+    if kind == "SWAP":
+        to_ref = {"staff_id": to_staff, "date": parse_date(body.get("their_date")), "shift_id": str(body.get("their_shift_id") or "").lower()}
+        if not SHIFT_ID_RE.match(to_ref["shift_id"]):
+            raise ApiError(400, "Choose which of their shifts you'd take.")
+        swap["ToShift"] = to_ref
+    problem, from_item, to_item = swap_problems(caller.org_id, swap)
+    if problem:
+        raise ApiError(409, problem)
+    # one open request per shift
+    mine = {from_item["ShiftId"]} | ({to_item["ShiftId"]} if to_item else set())
+    for other in query_all(KeyConditionExpression=Key("PK").eq(f"ORG#{caller.org_id}#SWAPS")):
+        theirs = {other["FromShift"]["shift_id"]} | ({other["ToShift"]["shift_id"]} if other.get("ToShift") else set())
+        if other["Status"] in SWAP_OPEN and mine & theirs:
+            raise ApiError(409, "There's already a swap request open for one of these shifts.")
+
+    swap_id = uuid.uuid4().hex[:12]
+    item = {**swap_key(caller.org_id, swap_id), "Type": "SWAP", "SwapId": swap_id, "OrgId": caller.org_id,
+            "Kind": kind, "Status": "PENDING_COLLEAGUE", "Note": parse_reason(body.get("note")),
+            "FromStaffId": caller.staff_id, "FromName": caller.full_name, "FromShift": shift_ref_json(from_item),
+            "ToStaffId": to_staff, "ToName": colleague.get("FullName", ""),
+            "CreatedAt": now_iso(), "Version": 0}
+    if to_item:
+        item["ToShift"] = shift_ref_json(to_item)
+    table.put_item(Item=item)
+    what = (f"take your {describe_ref(item['ToShift'])} in exchange for their {describe_ref(item['FromShift'])}"
+            if to_item else f"give you their shift {describe_ref(item['FromShift'])}")
+    note = f" Note: {item['Note']}" if item["Note"] else ""
+    queue_notice(caller.org_id, to_staff, f"Shift swap request from {caller.full_name}",
+                 f"{caller.full_name} would like to {what}. Accept or decline it in the app.{note}")
+    return response(201, {"message": f"Request sent to {colleague.get('FullName')}.", "swap_id": swap_id})
+
+
+def list_swaps(caller, body, query):
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=60)).isoformat()
+    items = query_all(KeyConditionExpression=Key("PK").eq(f"ORG#{caller.org_id}#SWAPS"))
+    visible = [i for i in items
+               if (i["Status"] in SWAP_OPEN or i.get("CreatedAt", "") >= cutoff)
+               and (caller.staff_id in (i["FromStaffId"], i["ToStaffId"]) or (caller.is_reviewer and can_approve_swap(caller, i)))]
+    visible.sort(key=lambda i: i.get("CreatedAt", ""), reverse=True)
+    return response(200, {"swaps": [swap_to_json(i, caller) for i in visible]})
+
+
+def load_swap(caller, body):
+    swap_id = str(body.get("swap_id") or "").strip().lower()
+    if not SWAP_ID_RE.match(swap_id):
+        raise ApiError(400, "swap_id is missing or invalid.")
+    item = table.get_item(Key=swap_key(caller.org_id, swap_id)).get("Item")
+    if not item or not (caller.staff_id in (item["FromStaffId"], item["ToStaffId"]) or can_approve_swap(caller, item)):
+        raise ApiError(404, "Swap request not found.")
+    return item
+
+
+def set_swap(item, changes):
+    changes = {**changes, "Version": item.get("Version", 0) + 1, "UpdatedAt": now_iso()}
+    names = {f"#f{i}": k for i, k in enumerate(changes)}
+    values = {f":v{i}": v for i, v in enumerate(changes.values())}
+    values[":ver"] = item.get("Version", 0)
+    try:
+        table.update_item(Key={"PK": item["PK"], "SK": item["SK"]},
+                          UpdateExpression="SET " + ", ".join(f"#f{i} = :v{i}" for i in range(len(changes))),
+                          ConditionExpression="Version = :ver", ExpressionAttributeNames=names, ExpressionAttributeValues=values)
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            raise ApiError(409, "This swap was just changed by someone else. Refresh and try again.")
+        raise
+
+
+def respond_swap(caller, body, query):
+    """The colleague accepts or declines."""
+    item = load_swap(caller, body)
+    if caller.staff_id != item["ToStaffId"]:
+        raise ApiError(403, "Only the colleague who was asked can answer this.")
+    if item["Status"] != "PENDING_COLLEAGUE":
+        raise ApiError(409, f"This request is already {item['Status'].lower().replace('_', ' ')}.")
+    decision = str(body.get("decision") or "").strip().upper()
+    if decision not in ("ACCEPT", "DECLINE"):
+        raise ApiError(400, "decision must be ACCEPT or DECLINE.")
+    if decision == "DECLINE":
+        set_swap(item, {"Status": "DECLINED", "Reason": parse_reason(body.get("reason")) or "Declined"})
+        queue_notice(caller.org_id, item["FromStaffId"], "Shift swap declined",
+                     f"{caller.full_name} declined your request about {describe_ref(item['FromShift'])}.")
+        return response(200, {"message": "Request declined."})
+    problem, _, _ = swap_problems(caller.org_id, item)
+    if problem:
+        raise ApiError(409, f"This swap can't go ahead: {problem}")
+    set_swap(item, {"Status": "PENDING_MANAGER"})
+    for reviewer in swap_reviewers(caller.org_id, item):
+        queue_notice(caller.org_id, reviewer, "Shift swap waiting for approval",
+                     f"{item['FromName']} and {item['ToName']} have agreed a swap ({describe_ref(item['FromShift'])}"
+                     + (f" ↔ {describe_ref(item['ToShift'])}" if item.get("ToShift") else ", given away") + "). Approve or reject it in the app.")
+    return response(200, {"message": "Accepted. It now needs a manager's approval."})
+
+
+def moved_shift_ops(item, new_staff, profile, actor_id, swap_id):
+    """Transaction steps moving one shift to another person (only if unchanged and not started)."""
+    new_item = {**item, **shift_key(item["OrgId"], new_staff, item["Date"], item["ShiftId"]),
+                "GSI1SK": f"{item['Date']}#{new_staff}#{item['ShiftId']}", "StaffId": new_staff,
+                "FullName": profile.get("FullName", ""), "JobTitle": profile.get("JobTitle", ""),
+                "SwapId": swap_id, "UpdatedAt": now_iso(), "UpdatedBy": actor_id}
+    new_item.pop("ReassignedFrom", None)
+    return [
+        {"Put": {"TableName": table.name, "Item": {k: serializer.serialize(v) for k, v in new_item.items()},
+                 "ConditionExpression": "attribute_not_exists(PK)"}},
+        {"Delete": {"TableName": table.name,
+                    "Key": {"PK": serializer.serialize(item["PK"]), "SK": serializer.serialize(item["SK"])},
+                    "ConditionExpression": "#s = :st AND attribute_not_exists(ClockInAt)",
+                    "ExpressionAttributeNames": {"#s": "Status"},
+                    "ExpressionAttributeValues": {":st": serializer.serialize(item["Status"])}}},
+    ]
+
+
+def decide_swap(caller, body, query):
+    """A manager/admin approves (shifts change hands) or rejects."""
+    require_reviewer(caller)
+    item = load_swap(caller, body)
+    if not can_approve_swap(caller, item):
+        raise ApiError(403, "You can't approve this swap.")
+    if item["Status"] != "PENDING_MANAGER":
+        raise ApiError(409, f"This swap is {item['Status'].lower().replace('_', ' ')}.")
+    decision = str(body.get("decision") or "").strip().upper()
+    if decision not in ("APPROVE", "REJECT"):
+        raise ApiError(400, "decision must be APPROVE or REJECT.")
+    people = (item["FromStaffId"], item["ToStaffId"])
+    if decision == "REJECT":
+        reason = parse_reason(body.get("reason")) or "Not approved"
+        set_swap(item, {"Status": "REJECTED", "Reason": reason, "DecidedBy": caller.staff_id})
+        for p in people:
+            queue_notice(caller.org_id, p, "Shift swap not approved",
+                         f"The swap about {describe_ref(item['FromShift'])} wasn't approved. Reason: {reason}")
+        return response(200, {"message": "Swap rejected."})
+
+    problem, from_item, to_item = swap_problems(caller.org_id, item)
+    if problem:
+        raise ApiError(409, f"This swap can't go ahead any more: {problem} Reject it, or ask them to request again.")
+    profiles = {p["StaffId"]: p for p in org_profiles(caller.org_id)}
+    ops = moved_shift_ops(from_item, item["ToStaffId"], profiles[item["ToStaffId"]], caller.staff_id, item["SwapId"])
+    if to_item:
+        ops += moved_shift_ops(to_item, item["FromStaffId"], profiles[item["FromStaffId"]], caller.staff_id, item["SwapId"])
+    set_swap(item, {"Status": "APPROVED", "DecidedBy": caller.staff_id})   # claim the decision first
+    try:
+        ddb_client.transact_write_items(TransactItems=ops)
+    except ClientError as e:
+        if e.response["Error"]["Code"] != "TransactionCanceledException":
+            raise
+        fresh = table.get_item(Key={"PK": item["PK"], "SK": item["SK"]}).get("Item")
+        set_swap(fresh, {"Status": "PENDING_MANAGER"})   # nothing moved: put it back
+        raise ApiError(409, "One of the shifts changed at the same moment. Refresh and try again.")
+    queue_notice(caller.org_id, item["ToStaffId"], "Shift swap approved",
+                 f"Approved: you now work {describe_ref(item['FromShift'])}"
+                 + (f" instead of {describe_ref(item['ToShift'])}." if to_item else "."))
+    queue_notice(caller.org_id, item["FromStaffId"], "Shift swap approved",
+                 (f"Approved: you now work {describe_ref(item['ToShift'])} instead of {describe_ref(item['FromShift'])}."
+                  if to_item else f"Approved: {item['ToName']} now works {describe_ref(item['FromShift'])}. You're off that shift."))
+    return response(200, {"message": f"Swap approved: {item['FromName']} and {item['ToName']} have been updated."})
+
+
+def cancel_swap(caller, body, query):
+    item = load_swap(caller, body)
+    if caller.staff_id != item["FromStaffId"]:
+        raise ApiError(403, "Only the person who asked can cancel the request.")
+    if item["Status"] not in SWAP_OPEN:
+        raise ApiError(409, f"This request is already {item['Status'].lower().replace('_', ' ')}.")
+    set_swap(item, {"Status": "CANCELLED"})
+    queue_notice(caller.org_id, item["ToStaffId"], "Shift swap request withdrawn",
+                 f"{item['FromName']} withdrew their request about {describe_ref(item['FromShift'])}.")
+    return response(200, {"message": "Request cancelled."})
+
+
 ROUTES = {
     ("GET", "/me"): get_me,
     ("GET", "/locations"): list_locations,
@@ -2718,6 +3043,12 @@ ROUTES = {
     ("POST", "/open-shifts/withdraw"): withdraw_claim,
     ("POST", "/open-shifts/decide"): decide_claim,
     ("POST", "/open-shifts/cancel"): cancel_open_shift,
+    ("GET", "/swaps"): list_swaps,
+    ("GET", "/swaps/colleagues"): swap_colleagues,
+    ("POST", "/swaps"): request_swap,
+    ("POST", "/swaps/respond"): respond_swap,
+    ("POST", "/swaps/decide"): decide_swap,
+    ("POST", "/swaps/cancel"): cancel_swap,
     ("GET", "/availability"): get_availability,
     ("GET", "/availability/team"): team_availability,
     ("POST", "/availability/weekly"): set_weekly_availability,

@@ -110,6 +110,14 @@
                     </table>
                 </div>
 
+                <h3 class="sub-heading">Shift swaps <span id="swapPendingCount" class="count count-small">0</span></h3>
+                <div class="table-wrapper">
+                    <table>
+                        <thead><tr><th>Request</th><th>Shifts</th><th>Actions</th></tr></thead>
+                        <tbody id="swapPendingBody"><tr><td colspan="3" class="empty-msg">Loading...</td></tr></tbody>
+                    </table>
+                </div>
+
                 <h3 class="sub-heading">Leave requests <span id="leavePendingCount" class="count count-small">0</span></h3>
                 <div class="table-wrapper">
                     <table>
@@ -325,6 +333,37 @@
                             </tr>
                         </thead>
                         <tbody id="tsLeaveBody"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- shift swaps - everyone -->
+            <div id="swapCard" class="card">
+                <h2>Shift Swaps</h2>
+                <p class="hint">Use the <strong>Swap</strong> button on one of your upcoming shifts to give it to a colleague or swap it for one of theirs. Your colleague accepts, then a manager approves.</p>
+                <div id="swapStatus" class="status"></div>
+                <div id="swapPanel" class="adjust-panel hidden">
+                    <h3 id="swapTitle">Swap a shift</h3>
+                    <div class="filter-row">
+                        <label>What would you like?
+                            <select id="swapKind" onchange="renderSwapPanel()">
+                                <option value="GIVE">Give it to a colleague</option>
+                                <option value="SWAP">Swap it for one of their shifts</option>
+                            </select>
+                        </label>
+                        <label>Colleague <select id="swapColleague" onchange="renderSwapPanel()"></select></label>
+                        <label id="swapTheirWrap" class="hidden">Their shift <select id="swapTheirShift"></select></label>
+                    </div>
+                    <input type="text" id="swapNote" placeholder="Note for your colleague (optional)">
+                    <div class="rota-panel-actions">
+                        <button class="btn-inline" onclick="sendSwap()">Send request</button>
+                        <button class="btn-inline btn-secondary" onclick="closeSwapPanel()">Close</button>
+                    </div>
+                </div>
+                <div class="table-wrapper">
+                    <table>
+                        <thead><tr><th>Request</th><th>Shifts</th><th>Status</th><th>Actions</th></tr></thead>
+                        <tbody id="swapBody"><tr><td colspan="4" class="empty-msg">Loading...</td></tr></tbody>
                     </table>
                 </div>
             </div>

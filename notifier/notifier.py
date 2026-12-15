@@ -106,6 +106,10 @@ def decide(event_name, old, new):
     if new.get("Draft") or (event_name == "MODIFY" and old.get("Draft")):
         return notes
 
+    # Shifts moved by an approved swap: the swap's own notices tell both people
+    if event_name == "INSERT" and new.get("SwapId") and new.get("SwapId") != old.get("SwapId"):
+        return notes
+
     if event_name == "INSERT" and new.get("ReassignedFrom"):
         # A manager moved this shift from someone else to this person
         return [

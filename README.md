@@ -100,6 +100,12 @@ All routes require `Authorization: Bearer <id_token>`.
 | POST | `/open-shifts/withdraw` | claimant | `date`, `open_id` |
 | POST | `/open-shifts/decide` | admin, location manager | `date`, `open_id`, `staff_id`, `decision` (`APPROVE`/`REJECT`), `reason` |
 | POST | `/open-shifts/cancel` | admin, location manager | `date`, `open_id` |
+| GET | `/swaps` | everyone: requests they're in / managers, admins: also ones at their locations (`can_approve`) | |
+| GET | `/swaps/colleagues` | shift owner | `?date=&shift_id=` → colleagues at the location, with their upcoming shifts that could be swapped |
+| POST | `/swaps` | shift owner | `kind` (`GIVE`/`SWAP`), `date`, `shift_id`, `to_staff_id`, `their_date` + `their_shift_id` (for `SWAP`), `note` |
+| POST | `/swaps/respond` | the colleague | `swap_id`, `decision` (`ACCEPT`/`DECLINE`), `reason` |
+| POST | `/swaps/decide` | admin, location manager | `swap_id`, `decision` (`APPROVE`/`REJECT`), `reason` |
+| POST | `/swaps/cancel` | requester | `swap_id` |
 
 ### Shift lifecycle
 
@@ -136,6 +142,14 @@ staff logs ──► PENDING ──► admin approves ──► APPROVED
 - Claims live in a map on the open-shift item with a `Version` number, so two people taking the last place at once can't both win; the loser's half-made shift is removed.
 - The rota shows unfilled places in an "Open shifts" row.
 - Stored as `PK = ORG#<org>#OPEN`, `SK = OPEN#<date>#<open_id>`.
+
+## Shift swaps
+
+- On an upcoming approved shift, staff press **Swap** to **give it away** to a colleague or **swap** it for one of the colleague's shifts. Only colleagues at the same location are offered.
+- The colleague accepts or declines, then a manager for the location (or an admin) approves. Everyone involved is emailed at each step.
+- Rules are checked when asking and again on approval: location, overlapping shifts (ignoring the one being given up) and approved leave. Shifts that have started, been clocked into, changed or cancelled can't be swapped; one open request per shift.
+- Approval moves the shifts in one DynamoDB transaction that fails if either shift changed meanwhile; the swap goes back to waiting with a message. Moved shifts carry `SwapId`, so the normal "You've been scheduled" emails are skipped in favour of the swap email.
+- Stored as `PK = ORG#<org>#SWAPS`, `SK = SWAP#<swap_id>`.
 
 ## Availability
 
@@ -280,5 +294,5 @@ SLOW_API=1 python3 tests/run_tests.py --ui   # browser tests on a simulated slow
 - [x] Draft and publish schedules
 - [x] Staff availability (weekly pattern + one-off dates, shown on the rota)
 - [x] Open shifts (first come first served, or manager chooses)
-- [ ] Shift swaps
+- [x] Shift swaps (give away or swap, colleague accepts, manager approves)
 - [ ] UK compliance rules engine (Working Time Regulations, Employment Rights Act 2025)
